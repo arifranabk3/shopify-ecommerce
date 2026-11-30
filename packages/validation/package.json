@@ -1,0 +1,19 @@
+{
+  "name": "@elvora/validation",
+  "version": "1.0.0",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "lint": "echo Linting validation...",
+    "dev": "tsc --watch"
+  },
+  "dependencies": {
+    "@elvora/shared": "*",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.3"
+  }
+}

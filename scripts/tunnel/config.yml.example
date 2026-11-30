@@ -1,0 +1,13 @@
+tunnel: your-tunnel-id-here
+credentials-file: C:\Users\<Username>\.cloudflared\<your-tunnel-id>.json
+
+ingress:
+  # Route traffic for your custom API domain through local Express port
+  - hostname: api-tunnel.yourdomain.com
+    service: http://127.0.0.1:4000
+    originRequest:
+      noTLSVerify: true
+      connectTimeout: 30s
+
+  # Catch-all rule (required by Cloudflare Tunnel)
+  - service: http_status:404

@@ -1,0 +1,19 @@
+{
+  "name": "@elvora/api-contracts",
+  "version": "1.0.0",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "lint": "echo Linting api-contracts...",
+    "dev": "tsc --watch"
+  },
+  "dependencies": {
+    "@elvora/shared": "*",
+    "@elvora/validation": "*"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.3"
+  }
+}

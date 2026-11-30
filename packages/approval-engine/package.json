@@ -1,0 +1,21 @@
+{
+  "name": "@elvora/approval-engine",
+  "version": "1.0.0",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "lint": "echo Linting approval-engine...",
+    "dev": "tsc --watch"
+  },
+  "dependencies": {
+    "@elvora/database": "*",
+    "@elvora/shared": "*",
+    "mongoose": "^8.10.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.4",
+    "typescript": "^5.7.3"
+  }
+}

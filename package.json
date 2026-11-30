@@ -1,0 +1,31 @@
+{
+  "name": "elvora-commerce-os",
+  "version": "1.0.0",
+  "private": true,
+  "packageManager": "npm@11.19.0",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "turbo run dev",
+    "dev:web": "npm run dev --workspace=@elvora/web",
+    "dev:api": "npm run dev --workspace=@elvora/api",
+    "dev:worker": "npm run dev --workspace=@elvora/worker",
+    "dev:all": "turbo run dev --filter=@elvora/web --filter=@elvora/api --filter=@elvora/worker",
+    "build": "turbo run build",
+    "lint": "turbo run lint",
+    "typecheck": "turbo run typecheck",
+    "test": "node --test tests/*.test.ts"
+  },
+  "devDependencies": {
+    "@typescript-eslint/eslint-plugin": "^8.24.1",
+    "@typescript-eslint/parser": "^8.24.1",
+    "eslint": "^9.20.1",
+    "mongodb-memory-server": "^11.4.0",
+    "playwright": "^1.65.1",
+    "prettier": "^3.5.1",
+    "turbo": "^2.4.4",
+    "typescript": "^5.7.3"
+  }
+}
