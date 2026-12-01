@@ -4,9 +4,11 @@ import {
   ApprovalRequestModel, 
   AuditLogModel, 
   JobModel, 
-  StoreIntegrationModel 
+  StoreIntegrationModel,
+  ProductResearchModel,
+  ProductScoreModel
 } from '@elvora/database';
-import { ApprovalStatus, JobStatus, IntegrationStatus } from '@elvora/shared';
+import { ApprovalStatus, JobStatus, IntegrationStatus, ScoreDecisionCategory } from '@elvora/shared';
 import { sendSuccess } from '../../middleware/response';
 import { authMiddleware, tenantMiddleware, AuthenticatedRequest } from '../../middleware/auth';
 import mongoose from 'mongoose';
@@ -24,14 +26,28 @@ dashboardRouter.get('/overview', tenantMiddleware(), async (req: AuthenticatedRe
     activeStores,
     pendingApprovals,
     activeIntegrations,
-    queuedJobs
+    queuedJobs,
+    totalResearchedProducts,
+    strongCandidates,
+    reviewRequired,
+    incompleteResearch,
+    recentScores
   ] = await Promise.all([
     StoreModel.countDocuments({ organizationId: orgId }),
     StoreModel.countDocuments({ organizationId: orgId, status: 'ACTIVE' }),
     ApprovalRequestModel.countDocuments({ organizationId: orgId, status: ApprovalStatus.PENDING }),
     StoreIntegrationModel.countDocuments({ organizationId: orgId, status: IntegrationStatus.CONNECTED }),
-    JobModel.countDocuments({ organizationId: orgId, status: JobStatus.QUEUED })
+    JobModel.countDocuments({ organizationId: orgId, status: JobStatus.QUEUED }),
+    ProductResearchModel.countDocuments({ organizationId: orgId }),
+    ProductScoreModel.countDocuments({ organizationId: orgId, decisionCategory: ScoreDecisionCategory.STRONG_CANDIDATE }),
+    ProductScoreModel.countDocuments({ organizationId: orgId, decisionCategory: ScoreDecisionCategory.REVIEW_REQUIRED }),
+    ProductScoreModel.countDocuments({ organizationId: orgId, decisionCategory: ScoreDecisionCategory.INCOMPLETE }),
+    ProductScoreModel.find({ organizationId: orgId }).select('confidenceLevel evidenceCoverage score').limit(50)
   ]);
+
+  const avgEvidenceCoverage = recentScores.length > 0
+    ? Math.round(recentScores.reduce((acc: number, curr: any) => acc + (curr.confidenceLevel || curr.evidenceCoverage || 0), 0) / recentScores.length)
+    : 0;
 
   return sendSuccess(res, {
     metrics: {
@@ -47,6 +63,13 @@ dashboardRouter.get('/overview', tenantMiddleware(), async (req: AuthenticatedRe
       },
       jobs: {
         queued: queuedJobs
+      },
+      productIntelligence: {
+        totalResearched: totalResearchedProducts,
+        strongCandidates,
+        reviewRequired,
+        incomplete: incompleteResearch,
+        averageEvidenceCoverage: avgEvidenceCoverage
       },
       // Financials are 0 / unavailable until live store sync exists (Per Specification)
       financials: {

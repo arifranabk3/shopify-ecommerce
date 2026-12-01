@@ -7,6 +7,7 @@ import {
   ProductCostAnalysisModel, 
   ProductScoreModel, 
   ProductDecisionModel,
+  SourcingDecisionModel,
   StoreModel,
   ScoringConfigurationModel
 } from '@elvora/database';
@@ -15,6 +16,8 @@ import {
   updateProductResearchSchema,
   createSupplierSchema,
   updateSupplierSchema,
+  verifySupplierSchema,
+  updateSupplierPerformanceSchema,
   createSupplierProductSchema,
   updateSupplierProductSchema,
   createCostAnalysisSchema,
@@ -28,6 +31,11 @@ import {
   ResearchStatus,
   calculateProductCostAnalysis,
   calculateProductScore,
+  calculateSupplierOperationalReliability,
+  generateSourcingRecommendations,
+  evaluateSupplierRisk,
+  SupplierRiskLevel,
+  SourcingDecisionStatus,
   validateScoringWeights,
   DEFAULT_SCORING_CONFIG,
   ScoringConfig,
@@ -446,6 +454,260 @@ productIntelligenceRouter.patch('/suppliers/:id', tenantMiddleware(), async (req
     return sendSuccess(res, supplier);
   } catch (err: any) {
     return sendError(res, 'INTERNAL_ERROR', err?.message || 'Failed to update supplier', [], 500);
+  }
+});
+
+/**
+ * POST /api/product-intelligence/suppliers/:id/verify
+ * Formally verify or change verification status of a supplier with audited checklist & evidence
+ * Only OWNER, ADMIN, MANAGER roles can verify suppliers
+ */
+productIntelligenceRouter.post('/suppliers/:id/verify', tenantMiddleware(['OWNER', 'ADMIN', 'MANAGER']), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { id } = req.params;
+    if (!Types.ObjectId.isValid(id)) {
+      return sendError(res, 'INVALID_ID', 'Malformed supplier identifier', [], 400);
+    }
+
+    const parseResult = verifySupplierSchema.safeParse(req.body);
+    if (!parseResult.success) {
+      return sendError(res, 'VALIDATION_ERROR', 'Invalid verification payload', parseResult.error.errors, 400);
+    }
+
+    const supplier = await SupplierModel.findOne({
+      _id: new Types.ObjectId(id),
+      organizationId: new Types.ObjectId(req.organizationId!)
+    });
+
+    if (!supplier) {
+      return sendError(res, 'NOT_FOUND', 'Supplier not found', [], 404);
+    }
+
+    const { status, evidenceSource, verificationNotes, expirationDate, checklist } = parseResult.data;
+
+    // Build checklist with timestamps & verifier attribution
+    const structuredChecklist: any = {};
+    if (checklist) {
+      for (const [key, item] of Object.entries(checklist)) {
+        if (item) {
+          structuredChecklist[key] = {
+            verified: item.verified,
+            notes: item.notes,
+            verifiedAt: item.verifiedAt ? new Date(item.verifiedAt) : new Date(),
+            verifiedBy: req.user!._id
+          };
+        }
+      }
+    }
+
+    supplier.verificationStatus = status;
+    supplier.verificationEvidence = {
+      evidenceSource,
+      verificationDate: new Date(),
+      verifiedBy: req.user!._id,
+      expirationDate: expirationDate ? new Date(expirationDate) : undefined,
+      verificationNotes,
+      checklist: structuredChecklist
+    };
+
+    await supplier.save();
+
+    await AuditEngine.record({
+      organizationId: req.organizationId!,
+      actorType: ActorType.USER,
+      actorId: req.user!._id.toString(),
+      action: 'SUPPLIER_VERIFICATION_UPDATE',
+      resourceType: 'Supplier',
+      resourceId: supplier._id.toString(),
+      result: AuditResult.SUCCESS,
+      metadata: {
+        newStatus: status,
+        evidenceSource,
+        verifiedBy: req.user!.email
+      }
+    });
+
+    return sendSuccess(res, supplier);
+  } catch (err: any) {
+    return sendError(res, 'INTERNAL_ERROR', err?.message || 'Failed to verify supplier', [], 500);
+  }
+});
+
+/**
+ * POST /api/product-intelligence/suppliers/:id/performance
+ * Records actual operational fulfillment metrics for a supplier
+ */
+productIntelligenceRouter.post('/suppliers/:id/performance', tenantMiddleware(['OWNER', 'ADMIN', 'MANAGER']), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { id } = req.params;
+    if (!Types.ObjectId.isValid(id)) {
+      return sendError(res, 'INVALID_ID', 'Malformed supplier identifier', [], 400);
+    }
+
+    const parseResult = updateSupplierPerformanceSchema.safeParse(req.body);
+    if (!parseResult.success) {
+      return sendError(res, 'VALIDATION_ERROR', 'Invalid performance payload', parseResult.error.errors, 400);
+    }
+
+    const supplier = await SupplierModel.findOne({
+      _id: new Types.ObjectId(id),
+      organizationId: new Types.ObjectId(req.organizationId!)
+    });
+
+    if (!supplier) {
+      return sendError(res, 'NOT_FOUND', 'Supplier not found', [], 404);
+    }
+
+    const current = supplier.performanceMetrics || {
+      ordersPlaced: 0,
+      ordersFulfilled: 0,
+      onTimeDeliveryRate: null,
+      cancellationRate: null,
+      refundRate: null,
+      qualityComplaints: 0,
+      averageFulfillmentTimeDays: null
+    };
+
+    supplier.performanceMetrics = {
+      ...current,
+      ...parseResult.data,
+      lastCalculatedAt: new Date()
+    };
+
+    await supplier.save();
+
+    await AuditEngine.record({
+      organizationId: req.organizationId!,
+      actorType: ActorType.USER,
+      actorId: req.user!._id.toString(),
+      action: 'SUPPLIER_PERFORMANCE_UPDATE',
+      resourceType: 'Supplier',
+      resourceId: supplier._id.toString(),
+      result: AuditResult.SUCCESS,
+      metadata: { metrics: parseResult.data }
+    });
+
+    return sendSuccess(res, supplier);
+  } catch (err: any) {
+    return sendError(res, 'INTERNAL_ERROR', err?.message || 'Failed to update supplier performance', [], 500);
+  }
+});
+
+/**
+ * GET /api/product-intelligence/research/:id/compare-suppliers
+ * Compares multiple supplier quotes for a given research product
+ */
+productIntelligenceRouter.get('/research/:id/compare-suppliers', tenantMiddleware(), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { id } = req.params;
+    if (!Types.ObjectId.isValid(id)) {
+      return sendError(res, 'INVALID_ID', 'Malformed research identifier', [], 400);
+    }
+
+    const research = await ProductResearchModel.findOne({
+      _id: new Types.ObjectId(id),
+      organizationId: new Types.ObjectId(req.organizationId!)
+    });
+    if (!research) {
+      return sendError(res, 'NOT_FOUND', 'Product research not found', [], 404);
+    }
+
+    const supplierProducts = await SupplierProductModel.find({
+      researchId: research._id,
+      organizationId: new Types.ObjectId(req.organizationId!)
+    })
+      .populate('supplierId')
+      .lean();
+
+    // Latest cost analysis for selling price baseline
+    const latestCost = await ProductCostAnalysisModel.findOne({
+      researchId: research._id,
+      organizationId: new Types.ObjectId(req.organizationId!)
+    }).sort({ calculatedAt: -1 });
+
+    const sellingPrice = latestCost?.sellingPrice ?? null;
+
+    // Compare matrix
+    const comparison = supplierProducts.map((sp: any) => {
+      const sup = sp.supplierId;
+      const productCost = sp.productCost;
+      const shippingCost = sp.shippingCost;
+      const hasCosts = productCost !== null && productCost !== undefined && shippingCost !== null && shippingCost !== undefined;
+      const landedCost = hasCosts ? Number((productCost + shippingCost).toFixed(2)) : null;
+      const margin = hasCosts && sellingPrice && sellingPrice > 0
+        ? Number((((sellingPrice - landedCost!) / sellingPrice) * 100).toFixed(2))
+        : null;
+
+      // Check stock staleness (30 days default)
+      const stockVerified = sp.stockVerifiedAt ? new Date(sp.stockVerifiedAt) : null;
+      const daysSinceStock = stockVerified
+        ? Math.floor((Date.now() - stockVerified.getTime()) / (1000 * 60 * 60 * 24))
+        : null;
+      const isStockStale = daysSinceStock !== null ? daysSinceStock > 30 : true;
+
+      // Phase 2.6: Pure Operational Reliability Evaluation
+      const reliabilityEval = calculateSupplierOperationalReliability(sup?.performanceMetrics);
+
+      return {
+        supplierProductId: sp._id.toString(),
+        supplierId: sup?._id?.toString(),
+        supplierName: sup?.name || 'Unknown Supplier',
+        country: sup?.country || 'UNKNOWN',
+        supplierType: sup?.supplierType || 'DIRECT_FACTORY',
+        warehouseLocations: sup?.warehouseLocations || [],
+        verificationStatus: sup?.verificationStatus || 'UNVERIFIED',
+        verificationEvidence: sup?.verificationEvidence || null,
+        operationalReliability: reliabilityEval,
+        performanceMetrics: sup?.performanceMetrics || null,
+        hasPerformanceData: reliabilityEval.hasEnoughData,
+        orderSampleSize: reliabilityEval.sampleSize,
+        confidenceLevel: reliabilityEval.confidenceLevel,
+        riskFlags: reliabilityEval.riskFlags,
+        productCost,
+        shippingCost,
+        currency: sp.currency,
+        landedCost,
+        estimatedMarginPercentage: margin,
+        stockQuantity: sp.stockQuantity,
+        stockVerifiedAt: sp.stockVerifiedAt,
+        isStockStale,
+        deliveryEstimate: sp.deliveryEstimate,
+        missingFields: [
+          ...(productCost === null || productCost === undefined ? ['productCost'] : []),
+          ...(shippingCost === null || shippingCost === undefined ? ['shippingCost'] : []),
+          ...(sp.stockQuantity === null || sp.stockQuantity === undefined ? ['stockQuantity'] : []),
+          ...(sp.deliveryEstimate?.maxDays === null || sp.deliveryEstimate?.maxDays === undefined ? ['deliveryEstimate'] : [])
+        ]
+      };
+    });
+
+    // Phase 2.6: Sourcing Recommendation Engine
+    const candidateOptions = comparison.map((c: any) => ({
+      supplierId: c.supplierId,
+      supplierName: c.supplierName,
+      verificationStatus: c.verificationStatus,
+      warehouseCountry: c.country,
+      landedCost: c.landedCost,
+      stockQuantity: c.stockQuantity,
+      isStockStale: c.isStockStale,
+      maxDeliveryDays: c.deliveryEstimate?.maxDays ?? null,
+      operationalReliabilityScore: c.operationalReliability?.operationalReliabilityScore ?? null,
+      orderSampleSize: c.orderSampleSize,
+      confidenceLevel: c.confidenceLevel
+    }));
+
+    const sourcingRecommendations = generateSourcingRecommendations(candidateOptions);
+
+    return sendSuccess(res, {
+      researchId: research._id.toString(),
+      productTitle: research.title,
+      sellingPriceBaseline: sellingPrice,
+      supplierCount: comparison.length,
+      comparison,
+      sourcingRecommendations
+    });
+  } catch (err: any) {
+    return sendError(res, 'INTERNAL_ERROR', err?.message || 'Failed to compare suppliers', [], 500);
   }
 });
 
@@ -929,10 +1191,16 @@ productIntelligenceRouter.post('/research/:id/score', tenantMiddleware(), async 
       };
     }
 
+    // Phase 2.6: Evaluate operational reliability of linked supplier
+    const supplierReliabilityEval = calculateSupplierOperationalReliability(supplier?.performanceMetrics);
+
     const scoringResult = calculateProductScore({
       marginPercentage: latestCost?.grossMarginPercentage,
       supplierVerificationStatus: supplier?.verificationStatus,
       hasDirectContact: Boolean(supplier?.contactInformation?.email || supplier?.contactInformation?.phone),
+      supplierHistoryOrderCount: supplierReliabilityEval.sampleSize,
+      supplierOperationalReliabilityScore: supplierReliabilityEval.operationalReliabilityScore,
+      supplierReliabilityEvidence: supplierReliabilityEval.hasEnoughData ? supplierReliabilityEval.explanation : undefined,
       deliveryMaxDays: supplierProduct?.deliveryEstimate?.maxDays,
       stockQuantity: supplierProduct?.stockQuantity,
       stockVerifiedAt: supplierProduct?.stockVerifiedAt,
@@ -1195,3 +1463,349 @@ productIntelligenceRouter.get('/research/:id/decision', tenantMiddleware(), asyn
     return sendError(res, 'INTERNAL_ERROR', err?.message || 'Failed to retrieve decision history', [], 500);
   }
 });
+
+// ============================================================================
+// 9. PHASE 2.7: SOURCING DECISIONS & SUPPLIER RISK APIS
+// ============================================================================
+
+/**
+ * GET /api/product-intelligence/suppliers/:id/risk-profile
+ * Evaluates the 10-category risk profile for a supplier
+ */
+productIntelligenceRouter.get('/suppliers/:id/risk-profile', tenantMiddleware(), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { id } = req.params;
+    if (!Types.ObjectId.isValid(id)) {
+      return sendError(res, 'INVALID_ID', 'Malformed supplier identifier', [], 400);
+    }
+
+    const supplier = await SupplierModel.findOne({
+      _id: new Types.ObjectId(id),
+      organizationId: new Types.ObjectId(req.organizationId!)
+    });
+    if (!supplier) {
+      return sendError(res, 'NOT_FOUND', 'Supplier not found', [], 404);
+    }
+
+    // Find linked supplier products to extract inventory, cost, and lead times
+    const linkedProducts = await SupplierProductModel.find({
+      supplierId: supplier._id,
+      organizationId: new Types.ObjectId(req.organizationId!)
+    }).lean();
+
+    const primaryProduct = linkedProducts[0];
+    const reliability = calculateSupplierOperationalReliability(supplier.performanceMetrics);
+
+    const riskProfile = evaluateSupplierRisk({
+      supplierId: supplier._id.toString(),
+      supplierName: supplier.name,
+      verificationStatus: supplier.verificationStatus,
+      verificationDate: supplier.verificationEvidence?.verificationDate ? new Date(supplier.verificationEvidence.verificationDate).toISOString() : null,
+      stockQuantity: primaryProduct?.stockQuantity ?? null,
+      stockVerifiedAt: primaryProduct?.stockVerifiedAt ? new Date(primaryProduct.stockVerifiedAt).toISOString() : null,
+      isStockStale: primaryProduct?.stockVerifiedAt 
+        ? Math.floor((Date.now() - new Date(primaryProduct.stockVerifiedAt).getTime()) / (24 * 60 * 60 * 1000)) > 30 
+        : false,
+      deliveryEstimateDays: primaryProduct?.deliveryEstimate?.maxDays ?? null,
+      productCost: primaryProduct?.productCost ?? null,
+      shippingCost: primaryProduct?.shippingCost ?? null,
+      landedCost: primaryProduct?.productCost && primaryProduct?.shippingCost 
+        ? primaryProduct.productCost + primaryProduct.shippingCost 
+        : null,
+      currency: primaryProduct?.currency ?? 'USD',
+      targetMarketCurrency: 'USD',
+      operationalMetrics: supplier.performanceMetrics,
+      reliabilityEvaluation: reliability
+    });
+
+    return sendSuccess(res, riskProfile);
+  } catch (err: any) {
+    return sendError(res, 'INTERNAL_ERROR', err?.message || 'Failed to evaluate supplier risk profile', [], 500);
+  }
+});
+
+/**
+ * POST /api/product-intelligence/research/:id/sourcing-decision
+ * Creates a formal Sourcing Decision draft or submits for human review
+ */
+productIntelligenceRouter.post('/research/:id/sourcing-decision', tenantMiddleware(), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { id } = req.params;
+    if (!Types.ObjectId.isValid(id)) {
+      return sendError(res, 'INVALID_ID', 'Malformed research identifier', [], 400);
+    }
+
+    const { 
+      supplierProductId, 
+      decisionReason, 
+      submitForApproval 
+    } = req.body;
+
+    if (!supplierProductId || !Types.ObjectId.isValid(supplierProductId)) {
+      return sendError(res, 'VALIDATION_ERROR', 'A valid supplierProductId is required', [], 400);
+    }
+    if (!decisionReason || typeof decisionReason !== 'string' || decisionReason.trim().length < 3) {
+      return sendError(res, 'VALIDATION_ERROR', 'A clear decisionReason (min 3 chars) is required', [], 400);
+    }
+
+    const research = await ProductResearchModel.findOne({
+      _id: new Types.ObjectId(id),
+      organizationId: new Types.ObjectId(req.organizationId!)
+    });
+    if (!research) {
+      return sendError(res, 'NOT_FOUND', 'Product research not found', [], 404);
+    }
+
+    // Verify supplier product belongs to this organization and matches research
+    const supplierProduct = await SupplierProductModel.findOne({
+      _id: new Types.ObjectId(supplierProductId),
+      organizationId: new Types.ObjectId(req.organizationId!),
+      researchId: research._id
+    });
+    if (!supplierProduct) {
+      return sendError(res, 'NOT_FOUND', 'Supplier quote does not exist or is not linked to this product research', [], 404);
+    }
+
+    // Fetch supplier entity
+    const supplier = await SupplierModel.findOne({
+      _id: supplierProduct.supplierId,
+      organizationId: new Types.ObjectId(req.organizationId!)
+    });
+    if (!supplier) {
+      return sendError(res, 'NOT_FOUND', 'Supplier not found', [], 404);
+    }
+
+    // Compute economics snapshot
+    const sellingPrice = research.targetSellingPrice || (supplierProduct.productCost ? supplierProduct.productCost * 2.5 : 50);
+    const productCost = supplierProduct.productCost ?? 0;
+    const shippingCost = supplierProduct.shippingCost ?? 0;
+    const landedCost = productCost + shippingCost;
+    const expectedGrossMargin = sellingPrice > 0 
+      ? Number((((sellingPrice - landedCost) / sellingPrice) * 100).toFixed(2))
+      : 0;
+
+    // Operational reliability snapshot
+    const reliability = calculateSupplierOperationalReliability(supplier.performanceMetrics);
+
+    // 10-category risk assessment snapshot
+    const isStockStale = supplierProduct.stockVerifiedAt 
+      ? Math.floor((Date.now() - new Date(supplierProduct.stockVerifiedAt).getTime()) / (24 * 60 * 60 * 1000)) > 30 
+      : false;
+
+    const riskProfile = evaluateSupplierRisk({
+      supplierId: supplier._id.toString(),
+      supplierName: supplier.name,
+      verificationStatus: supplier.verificationStatus,
+      verificationDate: supplier.verificationEvidence?.verificationDate ? new Date(supplier.verificationEvidence.verificationDate).toISOString() : null,
+      stockQuantity: supplierProduct.stockQuantity ?? null,
+      stockVerifiedAt: supplierProduct.stockVerifiedAt ? new Date(supplierProduct.stockVerifiedAt).toISOString() : null,
+      isStockStale,
+      deliveryEstimateDays: supplierProduct.deliveryEstimate?.maxDays ?? null,
+      productCost: supplierProduct.productCost ?? null,
+      shippingCost: supplierProduct.shippingCost ?? null,
+      landedCost: landedCost > 0 ? landedCost : null,
+      currency: supplierProduct.currency ?? 'USD',
+      targetMarketCurrency: 'USD',
+      operationalMetrics: supplier.performanceMetrics,
+      reliabilityEvaluation: reliability
+    });
+
+    let status = SourcingDecisionStatus.DRAFT;
+    let approvalRequestId: Types.ObjectId | undefined = undefined;
+
+    // STEP 4: If submitting for review, trigger human Approval Request
+    if (submitForApproval) {
+      status = SourcingDecisionStatus.UNDER_REVIEW;
+      const approvalRisk = riskProfile.overallRiskLevel === SupplierRiskLevel.HIGH 
+        ? RiskLevel.HIGH 
+        : riskProfile.overallRiskLevel === SupplierRiskLevel.MEDIUM 
+          ? RiskLevel.MEDIUM 
+          : RiskLevel.LOW;
+
+      const approval = await ApprovalEngine.createRequest({
+        organizationId: req.organizationId!,
+        storeId: research.storeId?.toString(),
+        actionType: 'SOURCING_DECISION_APPROVE',
+        resourceType: 'SourcingDecision',
+        resourceId: research._id.toString(),
+        riskLevel: approvalRisk,
+        payload: {
+          researchId: research._id.toString(),
+          productTitle: research.title,
+          supplierId: supplier._id.toString(),
+          supplierName: supplier.name,
+          landedCost,
+          sellingPrice,
+          expectedGrossMargin,
+          overallRiskLevel: riskProfile.overallRiskLevel,
+          decisionReason: decisionReason.trim()
+        },
+        requestedBy: req.user!._id.toString()
+      });
+
+      approvalRequestId = new Types.ObjectId(approval._id);
+    }
+
+    const sourcingDecision = await SourcingDecisionModel.create({
+      organizationId: new Types.ObjectId(req.organizationId!),
+      storeId: research.storeId,
+      researchId: research._id,
+      selectedSupplierId: supplier._id,
+      selectedSupplierProductId: supplierProduct._id,
+      supplierName: supplier.name,
+      status,
+      sellingPrice,
+      productCost,
+      shippingCost,
+      landedCost,
+      currency: supplierProduct.currency || 'USD',
+      expectedGrossMargin,
+      supplierReliabilityScore: reliability.operationalReliabilityScore,
+      supplierReliabilityConfidence: reliability.confidenceLevel,
+      supplierSampleSize: reliability.sampleSize,
+      riskAssessmentSnapshot: riskProfile,
+      overallRiskLevel: riskProfile.overallRiskLevel,
+      decisionReason: decisionReason.trim(),
+      decidedBy: req.user!._id,
+      approvalRequestId,
+      expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000) // 30 day decision validity
+    });
+
+    await AuditEngine.record({
+      organizationId: req.organizationId!,
+      storeId: research.storeId?.toString(),
+      actorType: ActorType.USER,
+      actorId: req.user!._id.toString(),
+      action: submitForApproval ? 'SOURCING_DECISION_SUBMIT' : 'SOURCING_DECISION_CREATE',
+      resourceType: 'SourcingDecision',
+      resourceId: sourcingDecision._id.toString(),
+      result: AuditResult.SUCCESS,
+      metadata: {
+        researchId: research._id.toString(),
+        supplierId: supplier._id.toString(),
+        supplierName: supplier.name,
+        status,
+        overallRiskLevel: riskProfile.overallRiskLevel,
+        hasApprovalRequest: Boolean(approvalRequestId)
+      }
+    });
+
+    return sendSuccess(res, sourcingDecision, undefined, 201);
+  } catch (err: any) {
+    return sendError(res, 'INTERNAL_ERROR', err?.message || 'Failed to create sourcing decision', [], 500);
+  }
+});
+
+/**
+ * GET /api/product-intelligence/research/:id/sourcing-decision
+ * Retrieves historical sourcing decisions for a research candidate
+ */
+productIntelligenceRouter.get('/research/:id/sourcing-decision', tenantMiddleware(), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { id } = req.params;
+    if (!Types.ObjectId.isValid(id)) {
+      return sendError(res, 'INVALID_ID', 'Malformed research identifier', [], 400);
+    }
+
+    const research = await ProductResearchModel.findOne({
+      _id: new Types.ObjectId(id),
+      organizationId: new Types.ObjectId(req.organizationId!)
+    });
+    if (!research) {
+      return sendError(res, 'NOT_FOUND', 'Product research not found', [], 404);
+    }
+
+    const decisions = await SourcingDecisionModel.find({
+      researchId: research._id,
+      organizationId: new Types.ObjectId(req.organizationId!)
+    })
+      .sort({ createdAt: -1 })
+      .populate('decidedBy', 'name email')
+      .populate('reviewedBy', 'name email')
+      .populate('approvalRequestId', 'status riskLevel approvedBy approvedAt')
+      .lean();
+
+    return sendSuccess(res, decisions);
+  } catch (err: any) {
+    return sendError(res, 'INTERNAL_ERROR', err?.message || 'Failed to list sourcing decisions', [], 500);
+  }
+});
+
+/**
+ * POST /api/product-intelligence/sourcing-decisions/:decisionId/review
+ * Approves or Rejects a sourcing decision under human governance
+ */
+productIntelligenceRouter.post('/sourcing-decisions/:decisionId/review', tenantMiddleware(), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { decisionId } = req.params;
+    if (!Types.ObjectId.isValid(decisionId)) {
+      return sendError(res, 'INVALID_ID', 'Malformed sourcing decision identifier', [], 400);
+    }
+
+    const { action, notes } = req.body;
+    if (!action || !['APPROVE', 'REJECT'].includes(action)) {
+      return sendError(res, 'VALIDATION_ERROR', 'Action must be either APPROVE or REJECT', [], 400);
+    }
+
+    const decision = await SourcingDecisionModel.findOne({
+      _id: new Types.ObjectId(decisionId),
+      organizationId: new Types.ObjectId(req.organizationId!)
+    });
+    if (!decision) {
+      return sendError(res, 'NOT_FOUND', 'Sourcing decision not found', [], 404);
+    }
+
+    // Role check: Only OWNER or ADMIN can review sourcing decisions
+    const userRole = req.membership?.role;
+    if (userRole !== 'OWNER' && userRole !== 'ADMIN') {
+      return sendError(res, 'FORBIDDEN', 'Only Organization Owners and Admins can approve or reject sourcing decisions', [], 403);
+    }
+
+    if (decision.status === SourcingDecisionStatus.APPROVED || decision.status === SourcingDecisionStatus.REJECTED) {
+      return sendError(res, 'INVALID_STATE', `Sourcing decision is already ${decision.status}`, [], 400);
+    }
+
+    const newStatus = action === 'APPROVE' ? SourcingDecisionStatus.APPROVED : SourcingDecisionStatus.REJECTED;
+    decision.status = newStatus;
+    decision.reviewedBy = req.user!._id;
+    decision.reviewedAt = new Date();
+    decision.reviewNotes = notes || (action === 'APPROVE' ? 'Approved by procurement management' : 'Rejected by procurement management');
+
+    // If an approval request is linked, advance it
+    if (decision.approvalRequestId) {
+      try {
+        if (action === 'APPROVE') {
+          await ApprovalEngine.approve(decision.approvalRequestId.toString(), req.user!._id.toString());
+        } else {
+          await ApprovalEngine.reject(decision.approvalRequestId.toString(), req.user!._id.toString(), notes || 'Procurement decision rejected');
+        }
+      } catch (err: any) {
+        // Log non-fatal error if approval engine already resolved
+        console.warn('Approval request sync note:', err.message);
+      }
+    }
+
+    await decision.save();
+
+    await AuditEngine.record({
+      organizationId: req.organizationId!,
+      storeId: decision.storeId?.toString(),
+      actorType: ActorType.USER,
+      actorId: req.user!._id.toString(),
+      action: action === 'APPROVE' ? 'SOURCING_DECISION_APPROVE' : 'SOURCING_DECISION_REJECT',
+      resourceType: 'SourcingDecision',
+      resourceId: decision._id.toString(),
+      result: AuditResult.SUCCESS,
+      metadata: {
+        decisionId: decision._id.toString(),
+        newStatus,
+        notes: decision.reviewNotes
+      }
+    });
+
+    return sendSuccess(res, decision);
+  } catch (err: any) {
+    return sendError(res, 'INTERNAL_ERROR', err?.message || 'Failed to review sourcing decision', [], 500);
+  }
+});
+

@@ -11,7 +11,10 @@ import {
   RefreshCw,
   ArrowRight,
   TrendingUp,
-  AlertCircle
+  AlertCircle,
+  Sparkles,
+  Layers,
+  Award
 } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
 import { Badge } from '@/components/ui/badge';
@@ -116,6 +119,25 @@ export default function DashboardPage() {
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <Card className="hover:border-primary/40 transition-all">
           <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2 p-5">
+            <CardTitle className="text-xs font-semibold text-muted uppercase tracking-wider">Product Intelligence</CardTitle>
+            <div className="p-2 rounded-lg bg-primary/10 text-primary">
+              <Sparkles className="h-4 w-4" />
+            </div>
+          </CardHeader>
+          <CardContent className="p-5 pt-0">
+            <div className="text-2xl font-bold tracking-tight text-text">
+              {metrics?.productIntelligence?.totalResearched ?? 0}
+            </div>
+            <div className="flex items-center space-x-1.5 mt-1.5 text-[11px] text-muted">
+              <span className="inline-block h-1.5 w-1.5 rounded-full bg-emerald-500"></span>
+              <span className="font-semibold text-text">{metrics?.productIntelligence?.strongCandidates ?? 0}</span>
+              <span>Strong candidates (≥80%)</span>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card className="hover:border-primary/40 transition-all">
+          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2 p-5">
             <CardTitle className="text-xs font-semibold text-muted uppercase tracking-wider">Store Fleet</CardTitle>
             <div className="p-2 rounded-lg bg-primary/10 text-primary">
               <Store className="h-4 w-4" />
@@ -149,32 +171,18 @@ export default function DashboardPage() {
 
         <Card className="hover:border-primary/40 transition-all">
           <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2 p-5">
-            <CardTitle className="text-xs font-semibold text-muted uppercase tracking-wider">Platform Adapters</CardTitle>
+            <CardTitle className="text-xs font-semibold text-muted uppercase tracking-wider">Evidence Coverage</CardTitle>
             <div className="p-2 rounded-lg bg-primary/10 text-primary">
-              <ShieldCheck className="h-4 w-4" />
+              <Award className="h-4 w-4" />
             </div>
           </CardHeader>
           <CardContent className="p-5 pt-0">
-            <div className="text-2xl font-bold tracking-tight text-text">{metrics?.integrations?.connected ?? 0}</div>
+            <div className="text-2xl font-bold tracking-tight text-text">
+              {metrics?.productIntelligence?.averageEvidenceCoverage ?? 0}%
+            </div>
             <div className="flex items-center space-x-1.5 mt-1.5 text-[11px] text-muted">
               <span className="inline-block h-1.5 w-1.5 rounded-full bg-primary"></span>
-              <span>Shopify / CJ Dropshipping</span>
-            </div>
-          </CardContent>
-        </Card>
-
-        <Card className="hover:border-border transition-all">
-          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2 p-5">
-            <CardTitle className="text-xs font-semibold text-muted uppercase tracking-wider">Gross Revenue</CardTitle>
-            <div className="p-2 rounded-lg bg-black/[0.04] text-muted">
-              <TrendingUp className="h-4 w-4" />
-            </div>
-          </CardHeader>
-          <CardContent className="p-5 pt-0">
-            <div className="text-2xl font-bold tracking-tight text-text font-mono">$0.00</div>
-            <div className="flex items-center space-x-1.5 mt-1.5">
-              <span className="h-1.5 w-1.5 rounded-full bg-amber-500"></span>
-              <span className="text-[10px] text-muted uppercase font-mono tracking-wider">Zero Fake Data · Idle</span>
+              <span>Average verified evidence</span>
             </div>
           </CardContent>
         </Card>

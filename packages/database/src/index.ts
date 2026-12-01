@@ -12,5 +12,6 @@ export * from './models/supplier-product.model';
 export * from './models/product-cost-analysis.model';
 export * from './models/product-score.model';
 export * from './models/product-decision.model';
+export * from './models/sourcing-decision.model';
 export * from './models/scoring-configuration.model';
 export * from './connection';

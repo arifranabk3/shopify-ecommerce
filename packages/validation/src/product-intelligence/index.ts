@@ -36,6 +36,31 @@ export const updateProductResearchSchema = z.object({
 });
 
 // 2. Supplier Schemas
+export const verificationChecklistItemSchema = z.object({
+  verified: z.boolean(),
+  notes: z.string().max(500).optional(),
+  verifiedAt: z.string().datetime().optional()
+});
+
+export const supplierVerificationChecklistSchema = z.object({
+  websiteAndIdentity: verificationChecklistItemSchema.optional(),
+  contactInformation: verificationChecklistItemSchema.optional(),
+  warehouseLocations: verificationChecklistItemSchema.optional(),
+  productCatalogue: verificationChecklistItemSchema.optional(),
+  variantAvailability: verificationChecklistItemSchema.optional(),
+  shippingInformation: verificationChecklistItemSchema.optional(),
+  deliveryEstimates: verificationChecklistItemSchema.optional(),
+  communicationHistory: verificationChecklistItemSchema.optional()
+});
+
+export const supplierVerificationEvidenceSchema = z.object({
+  evidenceSource: z.string().min(2, 'Evidence source required').max(500).trim(),
+  verificationDate: z.string().datetime().optional(),
+  expirationDate: z.string().datetime().optional(),
+  verificationNotes: z.string().max(2000).optional(),
+  checklist: supplierVerificationChecklistSchema.optional()
+});
+
 export const createSupplierSchema = z.object({
   name: z.string().min(2, 'Supplier name is required').max(200).trim(),
   website: z.string().url().optional().or(z.literal('')),
@@ -46,7 +71,16 @@ export const createSupplierSchema = z.object({
     contactPerson: z.string().max(100).optional(),
     address: z.string().max(300).optional()
   }).optional(),
+  supplierType: z.enum(['DIRECT_FACTORY', 'WHOLESALER', 'DROPSHIPPING_AGENT', 'DISTRIBUTOR', 'TRADING_COMPANY']).default('DIRECT_FACTORY'),
+  warehouseLocations: z.array(z.object({
+    country: z.string().min(2).max(3).toUpperCase().trim(),
+    city: z.string().max(100).optional(),
+    isPrimary: z.boolean().default(false),
+    fulfillmentLeadDays: z.number().int().min(0).optional()
+  })).optional(),
   verificationStatus: z.nativeEnum(SupplierVerificationStatus).default(SupplierVerificationStatus.UNVERIFIED),
+  verificationEvidence: supplierVerificationEvidenceSchema.optional(),
+  internalNotes: z.string().max(2000).optional(),
   notes: z.string().max(2000).optional()
 });
 
@@ -60,8 +94,35 @@ export const updateSupplierSchema = z.object({
     contactPerson: z.string().max(100).optional(),
     address: z.string().max(300).optional()
   }).optional(),
+  supplierType: z.enum(['DIRECT_FACTORY', 'WHOLESALER', 'DROPSHIPPING_AGENT', 'DISTRIBUTOR', 'TRADING_COMPANY']).optional(),
+  warehouseLocations: z.array(z.object({
+    country: z.string().min(2).max(3).toUpperCase().trim(),
+    city: z.string().max(100).optional(),
+    isPrimary: z.boolean().default(false),
+    fulfillmentLeadDays: z.number().int().min(0).optional()
+  })).optional(),
   verificationStatus: z.nativeEnum(SupplierVerificationStatus).optional(),
+  verificationEvidence: supplierVerificationEvidenceSchema.optional(),
+  internalNotes: z.string().max(2000).optional(),
   notes: z.string().max(2000).optional()
+});
+
+export const verifySupplierSchema = z.object({
+  status: z.nativeEnum(SupplierVerificationStatus),
+  evidenceSource: z.string().min(3, 'Evidence source is required').max(500).trim(),
+  verificationNotes: z.string().max(2000).optional(),
+  expirationDate: z.string().datetime().optional(),
+  checklist: supplierVerificationChecklistSchema.optional()
+});
+
+export const updateSupplierPerformanceSchema = z.object({
+  ordersPlaced: z.number().int().min(0).optional(),
+  ordersFulfilled: z.number().int().min(0).optional(),
+  onTimeDeliveryRate: z.number().min(0).max(100).nullable().optional(),
+  cancellationRate: z.number().min(0).max(100).nullable().optional(),
+  refundRate: z.number().min(0).max(100).nullable().optional(),
+  qualityComplaints: z.number().int().min(0).optional(),
+  averageFulfillmentTimeDays: z.number().min(0).nullable().optional()
 });
 
 // 3. Supplier Product Schemas
