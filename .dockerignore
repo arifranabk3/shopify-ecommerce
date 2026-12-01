@@ -1,0 +1,21 @@
+# Secrets & environment files
+.env
+.env.*
+!.env.example
+
+# Dependencies & build artifacts
+node_modules
+**/node_modules
+**/dist
+**/.next
+.turbo
+*.tsbuildinfo
+
+# VCS, docs, tests, local artifacts
+.git
+.gitignore
+screenshots
+tests
+docs
+*.log
+npm-debug.log*

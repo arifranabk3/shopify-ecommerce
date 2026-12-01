@@ -1,5 +1,5 @@
 import { Router, Response } from 'express';
-import { Types } from 'mongoose';
+import mongoose, { Types } from 'mongoose';
 import {
   WarehouseModel,
   InventoryItemModel,
@@ -2089,6 +2089,17 @@ inventoryRouter.get('/reservations', tenantMiddleware(), async (req: Authenticat
   }
 });
 
+class TxHttpError extends Error {
+  constructor(
+    public readonly statusCode: number,
+    public readonly code: string,
+    message: string,
+    public readonly details: any[] = []
+  ) {
+    super(message);
+  }
+}
+
 /**
  * POST /api/v1/inventory/reservations
  * Atomically reserves available stock for a future customer order (prevents overselling)
@@ -2097,132 +2108,153 @@ inventoryRouter.post(
   '/reservations',
   tenantMiddleware(OPERATOR_OR_HIGHER),
   async (req: AuthenticatedRequest, res: Response) => {
-    try {
-      const parsed = createStockReservationSchema.safeParse(req.body);
-      if (!parsed.success) {
-        return sendError(
-          res,
-          'VALIDATION_ERROR',
-          parsed.error.errors[0]?.message || 'Invalid reservation payload',
-          parsed.error.errors,
-          400
-        );
-      }
-
-      const orgObjId = new Types.ObjectId(req.organizationId!);
-      const data = parsed.data;
-
-      const dupResv = await StockReservationModel.findOne({
-        organizationId: orgObjId,
-        reservationKey: data.reservationKey
-      }).lean();
-      if (dupResv) {
-        return sendError(
-          res,
-          'DUPLICATE_RESERVATION',
-          `Reservation with key '${data.reservationKey}' already exists`,
-          [{ existingReservationId: (dupResv as any)._id }],
-          409
-        );
-      }
-
-      // Atomic conditional deduction from availableQuantity -> reservedQuantity
-      const updatedItem = await InventoryItemModel.findOneAndUpdate(
-        {
-          _id: new Types.ObjectId(data.inventoryItemId),
-          organizationId: orgObjId,
-          availableQuantity: { $gte: data.quantity }
-        },
-        {
-          $inc: {
-            availableQuantity: -data.quantity,
-            sellableQuantity: -data.quantity,
-            reservedQuantity: data.quantity,
-            version: 1
-          }
-        },
-        { new: true }
+    const parsed = createStockReservationSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return sendError(
+        res,
+        'VALIDATION_ERROR',
+        parsed.error.errors[0]?.message || 'Invalid reservation payload',
+        parsed.error.errors,
+        400
       );
+    }
 
-      if (!updatedItem) {
-        const exists = await InventoryItemModel.exists({
-          _id: new Types.ObjectId(data.inventoryItemId),
-          organizationId: orgObjId
-        });
-        if (!exists) {
-          return sendError(res, 'NOT_FOUND', 'Inventory item not found', [], 404);
+    const orgObjId = new Types.ObjectId(req.organizationId!);
+    const data = parsed.data;
+    const session = await InventoryItemModel.startSession();
+
+    try {
+      let resultPayload: { reservation: any; item: any; movement: any } | null = null;
+
+      await session.withTransaction(async () => {
+        const dupResv = await StockReservationModel.findOne({
+          organizationId: orgObjId,
+          reservationKey: data.reservationKey
+        })
+          .session(session)
+          .lean();
+        if (dupResv) {
+          throw new TxHttpError(
+            409,
+            'DUPLICATE_RESERVATION',
+            `Reservation with key '${data.reservationKey}' already exists`,
+            [{ existingReservationId: (dupResv as any)._id }]
+          );
         }
-        return sendError(
-          res,
-          'INSUFFICIENT_STOCK',
-          `Insufficient available stock to reserve ${data.quantity} unit(s)`,
-          [],
-          409
+
+        // Atomic conditional deduction from availableQuantity -> reservedQuantity
+        const updatedItem = await InventoryItemModel.findOneAndUpdate(
+          {
+            _id: new Types.ObjectId(data.inventoryItemId),
+            organizationId: orgObjId,
+            availableQuantity: { $gte: data.quantity }
+          },
+          {
+            $inc: {
+              availableQuantity: -data.quantity,
+              sellableQuantity: -data.quantity,
+              reservedQuantity: data.quantity,
+              version: 1
+            }
+          },
+          { new: true, session }
         );
-      }
 
-      const refreshedItem = await refreshItemStockStatus(updatedItem._id);
-      const prevAvailable = updatedItem.availableQuantity + data.quantity;
+        if (!updatedItem) {
+          const exists = await InventoryItemModel.exists({
+            _id: new Types.ObjectId(data.inventoryItemId),
+            organizationId: orgObjId
+          }).session(session);
+          if (!exists) {
+            throw new TxHttpError(404, 'NOT_FOUND', 'Inventory item not found');
+          }
+          throw new TxHttpError(
+            409,
+            'INSUFFICIENT_STOCK',
+            `Insufficient available stock to reserve ${data.quantity} unit(s)`
+          );
+        }
 
-      const reservation = await StockReservationModel.create({
-        organizationId: orgObjId,
-        storeId: updatedItem.storeId,
-        warehouseId: updatedItem.warehouseId || null,
-        inventoryItemId: updatedItem._id,
-        sku: updatedItem.sku,
-        orderReference: data.orderReference,
-        reservationKey: data.reservationKey,
-        quantity: data.quantity,
-        status: 'ACTIVE',
-        reservedBy: req.user!._id,
-        notes: data.notes,
-        expiresAt: data.expiresAt ? new Date(data.expiresAt) : null
-      });
+        const refreshedItem = await refreshItemStockStatus(updatedItem._id, session);
+        const prevAvailable = updatedItem.availableQuantity + data.quantity;
 
-      const movement = await InventoryMovementModel.create({
-        organizationId: orgObjId,
-        storeId: updatedItem.storeId,
-        warehouseId: updatedItem.warehouseId || null,
-        inventoryItemId: updatedItem._id,
-        productId: updatedItem.productId || null,
-        productVariantId: updatedItem.productVariantId || null,
-        sku: updatedItem.sku,
-        movementKey: `RESV:${data.reservationKey}`,
-        movementType: InventoryMovementType.CUSTOMER_ORDER_RESERVED,
-        affectedField: 'availableQuantity',
-        quantity: -data.quantity,
-        previousQuantity: prevAvailable,
-        newQuantity: updatedItem.availableQuantity,
-        referenceType: 'StockReservation',
-        referenceId: reservation._id.toString(),
-        performedBy: req.user!._id,
-        reason: data.notes || `Reserved ${data.quantity} units for order ${data.orderReference}`,
-        occurredAt: new Date()
+        const [reservation] = await StockReservationModel.create(
+          [
+            {
+              organizationId: orgObjId,
+              storeId: updatedItem.storeId,
+              warehouseId: updatedItem.warehouseId || null,
+              inventoryItemId: updatedItem._id,
+              sku: updatedItem.sku,
+              orderReference: data.orderReference,
+              reservationKey: data.reservationKey,
+              quantity: data.quantity,
+              status: 'ACTIVE',
+              reservedBy: req.user!._id,
+              notes: data.notes,
+              expiresAt: data.expiresAt ? new Date(data.expiresAt) : null
+            }
+          ],
+          { session }
+        );
+
+        const [movement] = await InventoryMovementModel.create(
+          [
+            {
+              organizationId: orgObjId,
+              storeId: updatedItem.storeId,
+              warehouseId: updatedItem.warehouseId || null,
+              inventoryItemId: updatedItem._id,
+              productId: updatedItem.productId || null,
+              productVariantId: updatedItem.productVariantId || null,
+              sku: updatedItem.sku,
+              movementKey: `RESV:${data.reservationKey}`,
+              movementType: InventoryMovementType.CUSTOMER_ORDER_RESERVED,
+              affectedField: 'availableQuantity',
+              quantity: -data.quantity,
+              previousQuantity: prevAvailable,
+              newQuantity: updatedItem.availableQuantity,
+              referenceType: 'StockReservation',
+              referenceId: reservation._id.toString(),
+              performedBy: req.user!._id,
+              reason: data.notes || `Reserved ${data.quantity} units for order ${data.orderReference}`,
+              occurredAt: new Date()
+            }
+          ],
+          { session }
+        );
+
+        resultPayload = { reservation, item: refreshedItem, movement };
       });
 
       await AuditEngine.record({
         organizationId: req.organizationId!,
-        storeId: updatedItem.storeId.toString(),
+        storeId: resultPayload!.item.storeId.toString(),
         actorType: ActorType.USER,
         actorId: req.user!._id.toString(),
         action: 'INVENTORY_RESERVATION_CREATE',
         resourceType: 'StockReservation',
-        resourceId: reservation._id.toString(),
+        resourceId: resultPayload!.reservation._id.toString(),
         result: AuditResult.SUCCESS,
         metadata: {
-          sku: updatedItem.sku,
+          sku: resultPayload!.item.sku,
           orderReference: data.orderReference,
           quantity: data.quantity,
           reservationKey: data.reservationKey
         }
       });
 
-      return sendSuccess(res, { reservation, item: refreshedItem, movement }, undefined, 201);
+      return sendSuccess(res, resultPayload, undefined, 201);
     } catch (err: any) {
+      if (err instanceof TxHttpError) {
+        return sendError(res, err.code, err.message, err.details, err.statusCode);
+      }
       if (err?.code === 11000) {
         return sendError(res, 'DUPLICATE_RESERVATION', 'Duplicate reservationKey detected', [], 409);
       }
       return sendError(res, 'INTERNAL_ERROR', err?.message || 'Failed to reserve stock', [], 500);
+    } finally {
+      await session.endSession();
     }
   }
 );
@@ -2235,99 +2267,140 @@ inventoryRouter.post(
   '/reservations/:id/fulfill',
   tenantMiddleware(OPERATOR_OR_HIGHER),
   async (req: AuthenticatedRequest, res: Response) => {
+    const { id } = req.params;
+    if (!Types.ObjectId.isValid(id)) return sendError(res, 'INVALID_ID', 'Malformed reservation identifier', [], 400);
+
+    const parsed = fulfillStockReservationSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return sendError(res, 'VALIDATION_ERROR', parsed.error.errors[0]?.message || 'Invalid fulfillment payload', parsed.error.errors, 400);
+    }
+
+    const orgObjId = new Types.ObjectId(req.organizationId!);
+    const data = parsed.data;
+    const session = await InventoryItemModel.startSession();
+
     try {
-      const { id } = req.params;
-      if (!Types.ObjectId.isValid(id)) return sendError(res, 'INVALID_ID', 'Malformed reservation identifier', [], 400);
+      let resultPayload: { reservation: any; item: any; movement: any; fulfillQty: number } | null = null;
 
-      const parsed = fulfillStockReservationSchema.safeParse(req.body);
-      if (!parsed.success) {
-        return sendError(res, 'VALIDATION_ERROR', parsed.error.errors[0]?.message || 'Invalid fulfillment payload', parsed.error.errors, 400);
-      }
-
-      const orgObjId = new Types.ObjectId(req.organizationId!);
-      const data = parsed.data;
-
-      const dupMov = await InventoryMovementModel.findOne({
-        organizationId: orgObjId,
-        movementKey: `RESV_FULFILL:${data.fulfillmentKey}`
-      }).lean();
-      if (dupMov) return sendError(res, 'DUPLICATE_MOVEMENT', 'Fulfillment key already processed', [], 409);
-
-      const reservation = await StockReservationModel.findOne({ _id: new Types.ObjectId(id), organizationId: orgObjId });
-      if (!reservation) return sendError(res, 'NOT_FOUND', 'Stock reservation not found', [], 404);
-
-      if (!['ACTIVE', 'PARTIALLY_FULFILLED'].includes(reservation.status)) {
-        return sendError(res, 'INVALID_STATE', `Cannot fulfill reservation in '${reservation.status}' status`, [], 400);
-      }
-
-      const remainingToFulfill = reservation.quantity - reservation.fulfilledQuantity - reservation.releasedQuantity;
-      const fulfillQty = data.quantity ?? remainingToFulfill;
-      if (fulfillQty <= 0 || fulfillQty > remainingToFulfill) {
-        return sendError(
-          res,
-          'VALIDATION_ERROR',
-          `Fulfillment quantity (${fulfillQty}) exceeds remaining reserved quantity (${remainingToFulfill})`,
-          [],
-          400
-        );
-      }
-
-      const updatedItem = await InventoryItemModel.findOneAndUpdate(
-        {
-          _id: reservation.inventoryItemId,
+      await session.withTransaction(async () => {
+        const dupMov = await InventoryMovementModel.findOne({
           organizationId: orgObjId,
-          reservedQuantity: { $gte: fulfillQty }
-        },
-        { $inc: { reservedQuantity: -fulfillQty, version: 1 } },
-        { new: true }
-      );
-      if (!updatedItem) {
-        return sendError(res, 'INSUFFICIENT_RESERVED_STOCK', 'Insufficient reserved stock for fulfillment', [], 409);
-      }
+          movementKey: `RESV_FULFILL:${data.fulfillmentKey}`
+        })
+          .session(session)
+          .lean();
+        if (dupMov) {
+          throw new TxHttpError(409, 'DUPLICATE_MOVEMENT', 'Fulfillment key already processed');
+        }
 
-      const refreshedItem = await refreshItemStockStatus(updatedItem._id);
-      const prevReserved = updatedItem.reservedQuantity + fulfillQty;
+        const reservation = await StockReservationModel.findOne({ _id: new Types.ObjectId(id), organizationId: orgObjId }).session(session);
+        if (!reservation) {
+          throw new TxHttpError(404, 'NOT_FOUND', 'Stock reservation not found');
+        }
 
-      reservation.fulfilledQuantity += fulfillQty;
-      reservation.fulfilledBy = req.user!._id;
-      const newRemaining = reservation.quantity - reservation.fulfilledQuantity - reservation.releasedQuantity;
-      reservation.status = newRemaining === 0 ? 'FULFILLED' : 'PARTIALLY_FULFILLED';
-      await reservation.save();
+        if (!['ACTIVE', 'PARTIALLY_FULFILLED'].includes(reservation.status)) {
+          throw new TxHttpError(400, 'INVALID_STATE', `Cannot fulfill reservation in '${reservation.status}' status`);
+        }
 
-      const movement = await InventoryMovementModel.create({
-        organizationId: orgObjId,
-        storeId: updatedItem.storeId,
-        warehouseId: updatedItem.warehouseId || null,
-        inventoryItemId: updatedItem._id,
-        sku: updatedItem.sku,
-        movementKey: `RESV_FULFILL:${data.fulfillmentKey}`,
-        movementType: InventoryMovementType.ORDER_FULFILLED,
-        affectedField: 'reservedQuantity',
-        quantity: -fulfillQty,
-        previousQuantity: prevReserved,
-        newQuantity: updatedItem.reservedQuantity,
-        referenceType: 'StockReservation',
-        referenceId: reservation._id.toString(),
-        performedBy: req.user!._id,
-        reason: data.notes || `Fulfilled ${fulfillQty} unit(s) for order ${reservation.orderReference}`,
-        occurredAt: new Date()
+        const remainingToFulfill = reservation.quantity - reservation.fulfilledQuantity - reservation.releasedQuantity;
+        const fulfillQty = data.quantity ?? remainingToFulfill;
+        if (fulfillQty <= 0 || fulfillQty > remainingToFulfill) {
+          throw new TxHttpError(
+            400,
+            'VALIDATION_ERROR',
+            `Fulfillment quantity (${fulfillQty}) exceeds remaining reserved quantity (${remainingToFulfill})`
+          );
+        }
+
+        const updatedItem = await InventoryItemModel.findOneAndUpdate(
+          {
+            _id: reservation.inventoryItemId,
+            organizationId: orgObjId,
+            reservedQuantity: { $gte: fulfillQty }
+          },
+          { $inc: { reservedQuantity: -fulfillQty, version: 1 } },
+          { new: true, session }
+        );
+        if (!updatedItem) {
+          throw new TxHttpError(409, 'INSUFFICIENT_RESERVED_STOCK', 'Insufficient reserved stock for fulfillment');
+        }
+
+        const refreshedItem = await refreshItemStockStatus(updatedItem._id, session);
+        const prevReserved = updatedItem.reservedQuantity + fulfillQty;
+
+        const newRemaining = reservation.quantity - (reservation.fulfilledQuantity + fulfillQty) - reservation.releasedQuantity;
+        const nextStatus = newRemaining === 0 ? 'FULFILLED' : 'PARTIALLY_FULFILLED';
+
+        const updatedReservation = await StockReservationModel.findOneAndUpdate(
+          {
+            _id: reservation._id,
+            organizationId: orgObjId,
+            status: { $in: ['ACTIVE', 'PARTIALLY_FULFILLED'] }
+          },
+          {
+            $inc: { fulfilledQuantity: fulfillQty },
+            $set: { fulfilledBy: req.user!._id, status: nextStatus }
+          },
+          { new: true, session }
+        );
+        if (!updatedReservation) {
+          throw new TxHttpError(409, 'INVALID_STATE', 'Reservation state changed concurrently');
+        }
+
+        const [movement] = await InventoryMovementModel.create(
+          [
+            {
+              organizationId: orgObjId,
+              storeId: updatedItem.storeId,
+              warehouseId: updatedItem.warehouseId || null,
+              inventoryItemId: updatedItem._id,
+              sku: updatedItem.sku,
+              movementKey: `RESV_FULFILL:${data.fulfillmentKey}`,
+              movementType: InventoryMovementType.ORDER_FULFILLED,
+              affectedField: 'reservedQuantity',
+              quantity: -fulfillQty,
+              previousQuantity: prevReserved,
+              newQuantity: updatedItem.reservedQuantity,
+              referenceType: 'StockReservation',
+              referenceId: updatedReservation._id.toString(),
+              performedBy: req.user!._id,
+              reason: data.notes || `Fulfilled ${fulfillQty} unit(s) for order ${updatedReservation.orderReference}`,
+              occurredAt: new Date()
+            }
+          ],
+          { session }
+        );
+
+        resultPayload = { reservation: updatedReservation, item: refreshedItem, movement, fulfillQty };
       });
 
       await AuditEngine.record({
         organizationId: req.organizationId!,
-        storeId: updatedItem.storeId.toString(),
+        storeId: resultPayload!.item.storeId.toString(),
         actorType: ActorType.USER,
         actorId: req.user!._id.toString(),
         action: 'INVENTORY_RESERVATION_FULFILL',
         resourceType: 'StockReservation',
-        resourceId: reservation._id.toString(),
+        resourceId: resultPayload!.reservation._id.toString(),
         result: AuditResult.SUCCESS,
-        metadata: { sku: updatedItem.sku, fulfillQty, status: reservation.status }
+        metadata: { sku: resultPayload!.item.sku, fulfillQty: resultPayload!.fulfillQty, status: resultPayload!.reservation.status }
       });
 
-      return sendSuccess(res, { reservation, item: refreshedItem, movement });
+      return sendSuccess(res, {
+        reservation: resultPayload!.reservation,
+        item: resultPayload!.item,
+        movement: resultPayload!.movement
+      });
     } catch (err: any) {
+      if (err instanceof TxHttpError) {
+        return sendError(res, err.code, err.message, err.details, err.statusCode);
+      }
+      if (err?.code === 11000) {
+        return sendError(res, 'DUPLICATE_MOVEMENT', 'Fulfillment key already processed', [], 409);
+      }
       return sendError(res, 'INTERNAL_ERROR', err?.message || 'Failed to fulfill reservation', [], 500);
+    } finally {
+      await session.endSession();
     }
   }
 );
@@ -2338,98 +2411,139 @@ inventoryRouter.post(
  * Releases remaining reserved stock back to available stock
  */
 async function handleReleaseOrCancelReservation(req: AuthenticatedRequest, res: Response, mode: 'RELEASED' | 'CANCELLED') {
+  const { id } = req.params;
+  if (!Types.ObjectId.isValid(id)) return sendError(res, 'INVALID_ID', 'Malformed reservation identifier', [], 400);
+
+  const parsed = releaseOrCancelReservationSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return sendError(res, 'VALIDATION_ERROR', parsed.error.errors[0]?.message || 'Invalid payload', parsed.error.errors, 400);
+  }
+
+  const orgObjId = new Types.ObjectId(req.organizationId!);
+  const data = parsed.data;
+  const session = await mongoose.startSession();
+
   try {
-    const { id } = req.params;
-    if (!Types.ObjectId.isValid(id)) return sendError(res, 'INVALID_ID', 'Malformed reservation identifier', [], 400);
+    let resultPayload: { reservation: any; item: any; movement: any; remainingToRelease: number } | null = null;
 
-    const parsed = releaseOrCancelReservationSchema.safeParse(req.body);
-    if (!parsed.success) {
-      return sendError(res, 'VALIDATION_ERROR', parsed.error.errors[0]?.message || 'Invalid payload', parsed.error.errors, 400);
-    }
-
-    const orgObjId = new Types.ObjectId(req.organizationId!);
-    const data = parsed.data;
-
-    const dupMov = await InventoryMovementModel.findOne({
-      organizationId: orgObjId,
-      movementKey: `RESV_REL:${data.actionKey}`
-    }).lean();
-    if (dupMov) return sendError(res, 'DUPLICATE_MOVEMENT', 'Action key already processed', [], 409);
-
-    const reservation = await StockReservationModel.findOne({ _id: new Types.ObjectId(id), organizationId: orgObjId });
-    if (!reservation) return sendError(res, 'NOT_FOUND', 'Stock reservation not found', [], 404);
-
-    if (!['ACTIVE', 'PARTIALLY_FULFILLED'].includes(reservation.status)) {
-      return sendError(res, 'INVALID_STATE', `Cannot ${mode.toLowerCase()} reservation in '${reservation.status}' status`, [], 400);
-    }
-
-    const remainingToRelease = reservation.quantity - reservation.fulfilledQuantity - reservation.releasedQuantity;
-    if (remainingToRelease <= 0) {
-      return sendError(res, 'INVALID_STATE', 'No remaining reserved quantity to release', [], 400);
-    }
-
-    const updatedItem = await InventoryItemModel.findOneAndUpdate(
-      {
-        _id: reservation.inventoryItemId,
+    await session.withTransaction(async () => {
+      const dupMov = await InventoryMovementModel.findOne({
         organizationId: orgObjId,
-        reservedQuantity: { $gte: remainingToRelease }
-      },
-      {
-        $inc: {
-          reservedQuantity: -remainingToRelease,
-          availableQuantity: remainingToRelease,
-          sellableQuantity: remainingToRelease,
-          version: 1
-        }
-      },
-      { new: true }
-    );
-    if (!updatedItem) {
-      return sendError(res, 'INSUFFICIENT_RESERVED_STOCK', 'Insufficient reserved stock to release', [], 409);
-    }
+        movementKey: `RESV_REL:${data.actionKey}`
+      })
+        .session(session)
+        .lean();
+      if (dupMov) {
+        throw new TxHttpError(409, 'DUPLICATE_MOVEMENT', 'Action key already processed');
+      }
 
-    const refreshedItem = await refreshItemStockStatus(updatedItem._id);
-    const prevAvailable = updatedItem.availableQuantity - remainingToRelease;
+      const reservation = await StockReservationModel.findOne({ _id: new Types.ObjectId(id), organizationId: orgObjId }).session(session);
+      if (!reservation) {
+        throw new TxHttpError(404, 'NOT_FOUND', 'Stock reservation not found');
+      }
 
-    reservation.releasedQuantity += remainingToRelease;
-    reservation.releasedBy = req.user!._id;
-    reservation.status = mode;
-    await reservation.save();
+      if (!['ACTIVE', 'PARTIALLY_FULFILLED'].includes(reservation.status)) {
+        throw new TxHttpError(400, 'INVALID_STATE', `Cannot ${mode.toLowerCase()} reservation in '${reservation.status}' status`);
+      }
 
-    const movement = await InventoryMovementModel.create({
-      organizationId: orgObjId,
-      storeId: updatedItem.storeId,
-      warehouseId: updatedItem.warehouseId || null,
-      inventoryItemId: updatedItem._id,
-      sku: updatedItem.sku,
-      movementKey: `RESV_REL:${data.actionKey}`,
-      movementType: InventoryMovementType.ORDER_CANCELLED,
-      affectedField: 'availableQuantity',
-      quantity: remainingToRelease,
-      previousQuantity: prevAvailable,
-      newQuantity: updatedItem.availableQuantity,
-      referenceType: 'StockReservation',
-      referenceId: reservation._id.toString(),
-      performedBy: req.user!._id,
-      reason: data.reason,
-      occurredAt: new Date()
+      const remainingToRelease = reservation.quantity - reservation.fulfilledQuantity - reservation.releasedQuantity;
+      if (remainingToRelease <= 0) {
+        throw new TxHttpError(400, 'INVALID_STATE', 'No remaining reserved quantity to release');
+      }
+
+      const updatedItem = await InventoryItemModel.findOneAndUpdate(
+        {
+          _id: reservation.inventoryItemId,
+          organizationId: orgObjId,
+          reservedQuantity: { $gte: remainingToRelease }
+        },
+        {
+          $inc: {
+            reservedQuantity: -remainingToRelease,
+            availableQuantity: remainingToRelease,
+            sellableQuantity: remainingToRelease,
+            version: 1
+          }
+        },
+        { new: true, session }
+      );
+      if (!updatedItem) {
+        throw new TxHttpError(409, 'INSUFFICIENT_RESERVED_STOCK', 'Insufficient reserved stock to release');
+      }
+
+      const refreshedItem = await refreshItemStockStatus(updatedItem._id, session);
+      const prevAvailable = updatedItem.availableQuantity - remainingToRelease;
+
+      const updatedReservation = await StockReservationModel.findOneAndUpdate(
+        {
+          _id: reservation._id,
+          organizationId: orgObjId,
+          status: { $in: ['ACTIVE', 'PARTIALLY_FULFILLED'] }
+        },
+        {
+          $inc: { releasedQuantity: remainingToRelease },
+          $set: { releasedBy: req.user!._id, status: mode }
+        },
+        { new: true, session }
+      );
+      if (!updatedReservation) {
+        throw new TxHttpError(409, 'INVALID_STATE', 'Reservation state changed concurrently');
+      }
+
+      const [movement] = await InventoryMovementModel.create(
+        [
+          {
+            organizationId: orgObjId,
+            storeId: updatedItem.storeId,
+            warehouseId: updatedItem.warehouseId || null,
+            inventoryItemId: updatedItem._id,
+            sku: updatedItem.sku,
+            movementKey: `RESV_REL:${data.actionKey}`,
+            movementType: InventoryMovementType.ORDER_CANCELLED,
+            affectedField: 'availableQuantity',
+            quantity: remainingToRelease,
+            previousQuantity: prevAvailable,
+            newQuantity: updatedItem.availableQuantity,
+            referenceType: 'StockReservation',
+            referenceId: updatedReservation._id.toString(),
+            performedBy: req.user!._id,
+            reason: data.reason,
+            occurredAt: new Date()
+          }
+        ],
+        { session }
+      );
+
+      resultPayload = { reservation: updatedReservation, item: refreshedItem, movement, remainingToRelease };
     });
 
     await AuditEngine.record({
       organizationId: req.organizationId!,
-      storeId: updatedItem.storeId.toString(),
+      storeId: resultPayload!.item.storeId.toString(),
       actorType: ActorType.USER,
       actorId: req.user!._id.toString(),
       action: mode === 'CANCELLED' ? 'INVENTORY_RESERVATION_CANCEL' : 'INVENTORY_RESERVATION_RELEASE',
       resourceType: 'StockReservation',
-      resourceId: reservation._id.toString(),
+      resourceId: resultPayload!.reservation._id.toString(),
       result: AuditResult.SUCCESS,
-      metadata: { sku: updatedItem.sku, releasedQuantity: remainingToRelease, reason: data.reason }
+      metadata: { sku: resultPayload!.item.sku, releasedQuantity: resultPayload!.remainingToRelease, reason: data.reason }
     });
 
-    return sendSuccess(res, { reservation, item: refreshedItem, movement });
+    return sendSuccess(res, {
+      reservation: resultPayload!.reservation,
+      item: resultPayload!.item,
+      movement: resultPayload!.movement
+    });
   } catch (err: any) {
+    if (err instanceof TxHttpError) {
+      return sendError(res, err.code, err.message, err.details, err.statusCode);
+    }
+    if (err?.code === 11000) {
+      return sendError(res, 'DUPLICATE_MOVEMENT', 'Action key already processed', [], 409);
+    }
     return sendError(res, 'INTERNAL_ERROR', err?.message || 'Failed to update reservation', [], 500);
+  } finally {
+    await session.endSession();
   }
 }
 

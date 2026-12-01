@@ -1,6 +1,6 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert';
-import { MongoMemoryServer } from 'mongodb-memory-server';
+import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import jwt from 'jsonwebtoken';
 import {
   connectDatabase,
@@ -28,7 +28,7 @@ import { createApp } from '../apps/api/dist/app.js';
 import { config } from '../apps/api/dist/config/env.js';
 
 describe('Phase 2.10 — Inventory Operations & Stock Intelligence Suite', () => {
-  let mongoServer: MongoMemoryServer;
+  let mongoServer: MongoMemoryReplSet;
   let server: any;
   let baseUrl: string;
 
@@ -61,7 +61,7 @@ describe('Phase 2.10 — Inventory Operations & Stock Intelligence Suite', () =>
   }
 
   before(async () => {
-    mongoServer = await MongoMemoryServer.create();
+    mongoServer = await MongoMemoryReplSet.create({ replSet: { count: 1 } });
     await connectDatabase(mongoServer.getUri());
 
     const app = createApp();

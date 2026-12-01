@@ -21,6 +21,7 @@ export interface IInventoryItem extends Document {
   reorderThreshold: number;
   unitCost: number;
   currency: string;
+  costBasisSource?: 'WEIGHTED_AVERAGE' | 'MIGRATED_HISTORICAL' | 'MANUAL' | 'UNKNOWN';
   stockStatus: StockStatus;
   lastReceiptId?: Types.ObjectId;
   lastVerifiedReceiptAt?: Date | null;
@@ -131,6 +132,11 @@ export const InventoryItemSchema = new Schema<IInventoryItem>(
       trim: true,
       uppercase: true,
       default: 'USD'
+    },
+    costBasisSource: {
+      type: String,
+      enum: ['WEIGHTED_AVERAGE', 'MIGRATED_HISTORICAL', 'MANUAL', 'UNKNOWN'],
+      default: 'UNKNOWN'
     },
     stockStatus: {
       type: String,

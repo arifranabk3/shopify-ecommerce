@@ -460,3 +460,44 @@ export function generateDetailedReorderRecommendations(
       'Draft reorder recommendations only. Purchase Orders are never created or submitted automatically.'
   };
 }
+
+export interface WeightedAverageCostInput {
+  existingQuantity: number;
+  existingUnitCost: number;
+  newReceiptQuantity: number;
+  newReceiptUnitCost: number;
+}
+
+/**
+ * Phase 2.10.2 Moving Weighted-Average Inventory Costing
+ * Formula: (Value of existing inventory + Value of new receipt) / (Existing quantity + New receipt quantity)
+ */
+export function calculateWeightedAverageCost(input: WeightedAverageCostInput): number {
+  const { existingQuantity, existingUnitCost, newReceiptQuantity, newReceiptUnitCost } = input;
+
+  if (
+    !Number.isFinite(existingQuantity) ||
+    !Number.isFinite(existingUnitCost) ||
+    !Number.isFinite(newReceiptQuantity) ||
+    !Number.isFinite(newReceiptUnitCost)
+  ) {
+    throw new Error('Weighted-average cost inputs must be finite numbers');
+  }
+  if (existingQuantity < 0 || existingUnitCost < 0 || newReceiptQuantity < 0 || newReceiptUnitCost < 0) {
+    throw new Error('Weighted-average cost inputs must be non-negative');
+  }
+
+  const totalQty = existingQuantity + newReceiptQuantity;
+  if (totalQty <= 0) {
+    return 0;
+  }
+  if (existingQuantity === 0) {
+    return Number(newReceiptUnitCost.toFixed(4));
+  }
+  if (newReceiptQuantity === 0) {
+    return Number(existingUnitCost.toFixed(4));
+  }
+
+  const totalValue = existingQuantity * existingUnitCost + newReceiptQuantity * newReceiptUnitCost;
+  return Number((totalValue / totalQty).toFixed(4));
+}

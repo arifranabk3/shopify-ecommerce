@@ -20,6 +20,12 @@ export interface IInventoryReceipt extends Document {
   receivedAt: Date;
   previousSellableQuantity: number;
   newSellableQuantity: number;
+  productId?: Types.ObjectId | null;
+  receivedQuantity?: number;
+  remainingQuantity?: number;
+  unitAcquisitionCost?: number | null;
+  currency?: string;
+  costCalculationMethod?: 'WEIGHTED_AVERAGE' | 'PO_UNIT_COST' | 'MIGRATED_HISTORICAL' | 'UNKNOWN';
   createdAt: Date;
   updatedAt: Date;
 }
@@ -120,6 +126,38 @@ export const InventoryReceiptSchema = new Schema<IInventoryReceipt>(
       type: Number,
       required: true,
       default: 0
+    },
+    productId: {
+      type: Schema.Types.ObjectId,
+      ref: 'ProductResearch',
+      default: null,
+      index: true
+    },
+    receivedQuantity: {
+      type: Number,
+      min: 0,
+      default: 0
+    },
+    remainingQuantity: {
+      type: Number,
+      min: 0,
+      default: 0
+    },
+    unitAcquisitionCost: {
+      type: Number,
+      min: 0,
+      default: null
+    },
+    currency: {
+      type: String,
+      trim: true,
+      uppercase: true,
+      default: 'USD'
+    },
+    costCalculationMethod: {
+      type: String,
+      enum: ['WEIGHTED_AVERAGE', 'PO_UNIT_COST', 'MIGRATED_HISTORICAL', 'UNKNOWN'],
+      default: 'WEIGHTED_AVERAGE'
     }
   },
   {

@@ -1,0 +1,74 @@
+name: MongoDB Daily Encrypted Backup (Free Tier)
+
+on:
+  schedule:
+    # Daily at 02:00 UTC
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Validate required secrets are configured (without printing values)
+        env:
+          HAS_MONGO_URI: ${{ secrets.MONGODB_URI != '' }}
+          HAS_ENC_KEY: ${{ secrets.BACKUP_ENCRYPTION_KEY != '' }}
+        run: |
+          if [ "$HAS_MONGO_URI" != "true" ]; then
+            echo "::error::Missing required GitHub secret: MONGODB_URI"
+            exit 1
+          fi
+          if [ "$HAS_ENC_KEY" != "true" ]; then
+            echo "::error::Missing required GitHub secret: BACKUP_ENCRYPTION_KEY"
+            exit 1
+          fi
+
+      - name: Run encrypted Docker mongodump backup
+        env:
+          MONGODB_URI: ${{ secrets.MONGODB_URI }}
+          BACKUP_ENCRYPTION_KEY: ${{ secrets.BACKUP_ENCRYPTION_KEY }}
+          BACKUP_RETENTION_DAILY: '14'
+          BACKUP_RETENTION_WEEKLY: '4'
+        run: node scripts/backup-mongodb.mjs
+
+      - name: Verify backup artifact integrity (checksum & non-empty)
+        run: |
+          set -e
+          ENC_FILE=$(ls -1t backups/daily/*.gz.enc | head -n 1)
+          if [ -z "$ENC_FILE" ] || [ ! -s "$ENC_FILE" ]; then
+            echo "::error::Backup verification failed: no non-empty .gz.enc archive found."
+            exit 1
+          fi
+          (cd backups/daily && sha256sum -c "$(basename "$ENC_FILE").sha256")
+          echo "Backup artifact verified: $(basename "$ENC_FILE") ($(wc -c < "$ENC_FILE") bytes)"
+
+      - name: Upload daily encrypted backup artifact (14-day retention)
+        uses: actions/upload-artifact@v4
+        with:
+          name: mongodb-encrypted-daily-${{ github.run_id }}
+          path: backups/daily/*.gz.enc*
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload weekly encrypted backup artifact (28-day / 4-week retention)
+        if: hashFiles('backups/weekly/*.gz.enc') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: mongodb-encrypted-weekly-${{ github.run_id }}
+          path: backups/weekly/*.gz.enc*
+          retention-days: 28
+          if-no-files-found: ignore
+
+      - name: Report backup failure
+        if: failure()
+        run: |
+          echo "::error::Elvora MongoDB scheduled backup failed. Check Atlas network access, least-privilege backup user credentials, and Docker mongodump logs."
