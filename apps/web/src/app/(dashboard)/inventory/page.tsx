@@ -37,6 +37,9 @@ import {
 
 type ActiveTab =
   | 'dashboard'
+  | 'availability'
+  | 'reservations'
+  | 'valuation'
   | 'warehouses'
   | 'warehouseDetail'
   | 'stock'
@@ -44,6 +47,9 @@ type ActiveTab =
   | 'receiving'
   | 'transfers'
   | 'alerts'
+  | 'slowMoving'
+  | 'recommendations'
+  | 'discrepancies'
   | 'reports';
 
 export default function InventoryWarehousePage() {
@@ -65,6 +71,19 @@ export default function InventoryWarehousePage() {
   const [receivablePOs, setReceivablePOs] = useState<PurchaseOrderItem[]>([]);
   const [lowStockAlerts, setLowStockAlerts] = useState<any>(null);
   const [reportsData, setReportsData] = useState<any>(null);
+  const [availabilityList, setAvailabilityList] = useState<any[]>([]);
+  const [reservationsList, setReservationsList] = useState<any[]>([]);
+  const [valuationData, setValuationData] = useState<any>(null);
+  const [intelligenceData, setIntelligenceData] = useState<any>(null);
+  const [reorderRecs, setReorderRecs] = useState<any>(null);
+
+  // Reservation Modal State
+  const [showReserveModal, setShowReserveModal] = useState(false);
+  const [resvItemId, setResvItemId] = useState('');
+  const [resvOrderRef, setResvOrderRef] = useState('');
+  const [resvQty, setResvQty] = useState('1');
+  const [resvNotes, setResvNotes] = useState('');
+  const [savingResv, setSavingResv] = useState(false);
 
   // Filters
   const [stockSearch, setStockSearch] = useState('');
@@ -155,7 +174,12 @@ export default function InventoryWarehousePage() {
           trfRes,
           poRes,
           alertsRes,
-          repRes
+          repRes,
+          availRes,
+          resvRes,
+          valRes,
+          intelRes,
+          recRes
         ] = await Promise.all([
           apiFetch<StoreType[]>('/stores', {}, orgId),
           apiFetch<any>('/inventory/dashboard', {}, orgId),
@@ -165,7 +189,12 @@ export default function InventoryWarehousePage() {
           apiFetch<WarehouseTransferItem[]>('/inventory/transfers', {}, orgId),
           apiFetch<any>('/purchase-orders?limit=50', {}, orgId),
           apiFetch<any>('/inventory/alerts/low-stock', {}, orgId),
-          apiFetch<any>('/inventory/reports', {}, orgId)
+          apiFetch<any>('/inventory/reports', {}, orgId),
+          apiFetch<any[]>('/inventory/availability', {}, orgId),
+          apiFetch<any[]>('/inventory/reservations', {}, orgId),
+          apiFetch<any>('/inventory/valuation', {}, orgId),
+          apiFetch<any>('/inventory/intelligence', {}, orgId),
+          apiFetch<any>('/inventory/reorder-recommendations', {}, orgId)
         ]);
 
         if (storesRes.success && storesRes.data) {
@@ -199,6 +228,11 @@ export default function InventoryWarehousePage() {
         }
         if (alertsRes.success && alertsRes.data) setLowStockAlerts(alertsRes.data);
         if (repRes.success && repRes.data) setReportsData(repRes.data);
+        if (availRes.success && availRes.data) setAvailabilityList(availRes.data);
+        if (resvRes.success && resvRes.data) setReservationsList(resvRes.data);
+        if (valRes.success && valRes.data) setValuationData(valRes.data);
+        if (intelRes.success && intelRes.data) setIntelligenceData(intelRes.data);
+        if (recRes.success && recRes.data) setReorderRecs(recRes.data);
       } catch (err: any) {
         setError(err?.message || 'Failed to load inventory telemetry.');
       } finally {
@@ -481,6 +515,54 @@ export default function InventoryWarehousePage() {
     }
   };
 
+  const handleCreateReservation = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!orgId || !resvItemId) return;
+    setSavingResv(true);
+    setError(null);
+    const res = await apiFetch(
+      '/inventory/reservations',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          inventoryItemId: resvItemId,
+          orderReference: resvOrderRef.trim(),
+          reservationKey: `RESV-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          quantity: parseInt(resvQty, 10) || 1,
+          notes: resvNotes.trim() || undefined
+        })
+      },
+      orgId
+    );
+    setSavingResv(false);
+    if (res.success) {
+      setShowReserveModal(false);
+      setResvOrderRef('');
+      setResvQty('1');
+      setResvNotes('');
+      setSuccessMsg('Stock reserved atomically.');
+      loadAll(true);
+    } else {
+      setError(res.error?.message || 'Failed to reserve stock.');
+    }
+  };
+
+  const handleReservationAction = async (resvId: string, action: 'fulfill' | 'release' | 'cancel') => {
+    if (!orgId) return;
+    const key = `${action.toUpperCase()}-${Date.now()}`;
+    const body =
+      action === 'fulfill'
+        ? { fulfillmentKey: key, notes: 'Fulfilled reservation' }
+        : { actionKey: key, reason: `Reservation ${action}ed by operator` };
+    const res = await apiFetch(`/inventory/reservations/${resvId}/${action}`, { method: 'POST', body: JSON.stringify(body) }, orgId);
+    if (res.success) {
+      setSuccessMsg(`Reservation ${action}ed.`);
+      loadAll(true);
+    } else {
+      setError(res.error?.message || `Failed to ${action} reservation.`);
+    }
+  };
+
   const getStatusBadgeVariant = (status: string): 'success' | 'warning' | 'danger' | 'outline' | 'default' => {
     if (status === 'IN_STOCK' || status === 'ACTIVE' || status === 'RECEIVED' || status === 'APPROVED') return 'success';
     if (status === 'LOW_STOCK' || status === 'PENDING_APPROVAL' || status === 'DISPATCHED' || status === 'IN_TRANSIT' || status === 'RESERVED')
@@ -553,10 +635,17 @@ export default function InventoryWarehousePage() {
         </div>
       )}
 
-      {/* 9-Tab Navigation Bar */}
+      {/* Navigation Tabs */}
       <div className="border-b border-border/80 flex items-center space-x-1 overflow-x-auto pb-px scrollbar-none">
         {[
-          { id: 'dashboard', label: 'Inventory Dashboard', icon: BarChart3 },
+          { id: 'dashboard', label: 'Stock Overview', icon: BarChart3 },
+          { id: 'availability', label: `Stock Availability (${availabilityList.length})`, icon: Boxes },
+          { id: 'reservations', label: `Reservations (${reservationsList.length})`, icon: PackageCheck },
+          { id: 'valuation', label: 'Inventory Valuation', icon: SlidersHorizontal },
+          { id: 'alerts', label: `Low Stock Alerts (${lowStockAlerts?.totalAlerts || 0})`, icon: AlertTriangle },
+          { id: 'slowMoving', label: `Slow-Moving (${intelligenceData?.slowMovingItems?.length || 0})`, icon: History },
+          { id: 'recommendations', label: `Reorder Recs (${reorderRecs?.totalRecommendations || 0})`, icon: Plus },
+          { id: 'discrepancies', label: 'Discrepancies', icon: ShieldAlert },
           { id: 'warehouses', label: `Warehouses (${warehouses.length})`, icon: Building2 },
           {
             id: 'warehouseDetail',
@@ -568,7 +657,6 @@ export default function InventoryWarehousePage() {
           { id: 'movements', label: `Movements (${movements.length})`, icon: History },
           { id: 'receiving', label: `Goods Receiving (${receivablePOs.length})`, icon: PackageCheck },
           { id: 'transfers', label: `Transfers (${transfers.length})`, icon: ArrowLeftRight },
-          { id: 'alerts', label: `Low Stock Alerts (${lowStockAlerts?.totalAlerts || 0})`, icon: AlertTriangle },
           { id: 'reports', label: 'Inventory Reports', icon: SlidersHorizontal }
         ].map((tab) => {
           const Icon = tab.icon;
@@ -1415,6 +1503,283 @@ export default function InventoryWarehousePage() {
       )}
 
       {/* ========================================================================= */}
+      {/* PHASE 2.10 VIEWS: AVAILABILITY, RESERVATIONS, VALUATION, SLOW-MOVING, RECS, DISCREPANCIES */}
+      {/* ========================================================================= */}
+      {activeTab === 'availability' && (
+        <div className="space-y-4">
+          <div className="p-3 rounded-lg border border-primary/20 bg-primary/5 text-xs text-text">
+            <strong>Availability Formula:</strong> Available Stock = Physical Stock &minus; Reserved Stock &minus; Damaged Stock. Incoming and In-Transit stock are excluded.
+          </div>
+          <div className="rounded-lg border border-border/80 bg-surface overflow-x-auto">
+            <table className="w-full text-left text-xs min-w-[760px]">
+              <thead className="bg-surface/80 text-muted uppercase text-[10px] tracking-wider border-b border-border/80">
+                <tr>
+                  <th className="px-4 py-3 font-medium">SKU</th>
+                  <th className="px-4 py-3 font-medium">Warehouse</th>
+                  <th className="px-4 py-3 font-medium">Physical</th>
+                  <th className="px-4 py-3 font-medium">Reserved</th>
+                  <th className="px-4 py-3 font-medium">Damaged</th>
+                  <th className="px-4 py-3 font-medium">Available</th>
+                  <th className="px-4 py-3 font-medium">Incoming</th>
+                  <th className="px-4 py-3 font-medium">In-Transit</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border/60">
+                {availabilityList.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} className="px-4 py-8 text-center text-muted">No stock records available.</td>
+                  </tr>
+                ) : (
+                  availabilityList.map((row) => (
+                    <tr key={row.inventoryItemId} className="hover:bg-background/50">
+                      <td className="px-4 py-3 font-mono font-semibold text-text">{row.sku}</td>
+                      <td className="px-4 py-3 text-muted">{row.warehouseId?.name || 'Store Default'}</td>
+                      <td className="px-4 py-3 font-mono text-text">{row.physicalStock}</td>
+                      <td className="px-4 py-3 font-mono text-primary">{row.reservedStock}</td>
+                      <td className="px-4 py-3 font-mono text-danger">{row.damagedStock}</td>
+                      <td className="px-4 py-3 font-mono font-bold text-success">{row.availableStock}</td>
+                      <td className="px-4 py-3 font-mono text-warning">{row.incomingStock}</td>
+                      <td className="px-4 py-3 font-mono text-warning">{row.inTransitStock}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {activeTab === 'reservations' && (
+        <div className="space-y-4">
+          <div className="flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-semibold text-text">Stock Reservation Management</h3>
+              <p className="text-xs text-muted">Atomic order reservations preventing overselling.</p>
+            </div>
+            <Button size="sm" onClick={() => setShowReserveModal(true)} className="gap-1.5 text-xs">
+              <Plus className="h-3.5 w-3.5" />
+              Reserve Stock
+            </Button>
+          </div>
+          <div className="rounded-lg border border-border/80 bg-surface overflow-x-auto">
+            <table className="w-full text-left text-xs min-w-[780px]">
+              <thead className="bg-surface/80 text-muted uppercase text-[10px] tracking-wider border-b border-border/80">
+                <tr>
+                  <th className="px-4 py-3 font-medium">Order Ref</th>
+                  <th className="px-4 py-3 font-medium">SKU</th>
+                  <th className="px-4 py-3 font-medium">Warehouse</th>
+                  <th className="px-4 py-3 font-medium">Reserved / Fulfilled</th>
+                  <th className="px-4 py-3 font-medium">Status</th>
+                  <th className="px-4 py-3 font-medium text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border/60">
+                {reservationsList.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="px-4 py-8 text-center text-muted">No stock reservations recorded.</td>
+                  </tr>
+                ) : (
+                  reservationsList.map((r) => (
+                    <tr key={r._id} className="hover:bg-background/50">
+                      <td className="px-4 py-3 font-mono font-semibold text-text">{r.orderReference}</td>
+                      <td className="px-4 py-3 font-mono text-text">{r.sku}</td>
+                      <td className="px-4 py-3 text-muted">{r.warehouseId?.name || 'Store Default'}</td>
+                      <td className="px-4 py-3 font-mono">
+                        {r.quantity} / <span className="text-success">{r.fulfilledQuantity}</span>
+                      </td>
+                      <td className="px-4 py-3">
+                        <Badge variant={getStatusBadgeVariant(r.status)} className="text-[10px]">{r.status}</Badge>
+                      </td>
+                      <td className="px-4 py-3 text-right space-x-1">
+                        {['ACTIVE', 'PARTIALLY_FULFILLED'].includes(r.status) && (
+                          <>
+                            <Button size="sm" variant="outline" onClick={() => handleReservationAction(r._id, 'fulfill')} className="h-7 text-[11px] text-success">
+                              Fulfill
+                            </Button>
+                            <Button size="sm" variant="outline" onClick={() => handleReservationAction(r._id, 'release')} className="h-7 text-[11px]">
+                              Release
+                            </Button>
+                            <Button size="sm" variant="outline" onClick={() => handleReservationAction(r._id, 'cancel')} className="h-7 text-[11px] text-danger">
+                              Cancel
+                            </Button>
+                          </>
+                        )}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {activeTab === 'valuation' && (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <Card>
+            <CardHeader className="pb-2">
+              <CardTitle className="text-xs font-semibold uppercase tracking-wider text-muted">Warehouse-Level Valuation</CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-2 text-xs">
+              {valuationData?.byWarehouse?.length > 0 ? (
+                valuationData.byWarehouse.map((w: any) => (
+                  <div key={`${w.warehouseId}-${w.currency}`} className="p-3 rounded bg-surface/60 border border-border/60 flex justify-between items-center">
+                    <div>
+                      <div className="font-semibold text-text">{w.warehouseName}</div>
+                      <div className="text-[11px] text-muted">{w.skuCount} SKUs &middot; {w.quantityOnHand} units on hand</div>
+                    </div>
+                    <div className="font-mono font-bold text-success">{w.currency} {w.totalInventoryValue.toFixed(2)}</div>
+                  </div>
+                ))
+              ) : (
+                <p className="text-muted py-4 text-center">No warehouse valuation data.</p>
+              )}
+            </CardContent>
+          </Card>
+          <Card>
+            <CardHeader className="pb-2">
+              <CardTitle className="text-xs font-semibold uppercase tracking-wider text-muted">Store-Level Valuation</CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-2 text-xs">
+              {valuationData?.byStore?.length > 0 ? (
+                valuationData.byStore.map((s: any) => (
+                  <div key={`${s.storeId}-${s.currency}`} className="p-3 rounded bg-surface/60 border border-border/60 flex justify-between items-center">
+                    <div>
+                      <div className="font-semibold text-text">{s.storeName}</div>
+                      <div className="text-[11px] text-muted">{s.skuCount} SKUs &middot; {s.quantityOnHand} units on hand</div>
+                    </div>
+                    <div className="font-mono font-bold text-primary">{s.currency} {s.totalInventoryValue.toFixed(2)}</div>
+                  </div>
+                ))
+              ) : (
+                <p className="text-muted py-4 text-center">No store valuation data.</p>
+              )}
+            </CardContent>
+          </Card>
+        </div>
+      )}
+
+      {activeTab === 'slowMoving' && (
+        <div className="rounded-lg border border-border/80 bg-surface overflow-x-auto">
+          <table className="w-full text-left text-xs min-w-[720px]">
+            <thead className="bg-surface/80 text-muted uppercase text-[10px] tracking-wider border-b border-border/80">
+              <tr>
+                <th className="px-4 py-3 font-medium">SKU</th>
+                <th className="px-4 py-3 font-medium">Warehouse</th>
+                <th className="px-4 py-3 font-medium">Available</th>
+                <th className="px-4 py-3 font-medium">Age (Days)</th>
+                <th className="px-4 py-3 font-medium">30d Sales</th>
+                <th className="px-4 py-3 font-medium">Turnover</th>
+                <th className="px-4 py-3 font-medium">Classification</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-border/60">
+              {!intelligenceData?.slowMovingItems?.length ? (
+                <tr>
+                  <td colSpan={7} className="px-4 py-8 text-center text-muted">No slow-moving or dead stock detected.</td>
+                </tr>
+              ) : (
+                intelligenceData.slowMovingItems.map((it: any) => (
+                  <tr key={it.inventoryItemId}>
+                    <td className="px-4 py-3 font-mono font-semibold text-text">{it.sku}</td>
+                    <td className="px-4 py-3 text-muted">{it.warehouseName}</td>
+                    <td className="px-4 py-3 font-mono text-text">{it.availableStock}</td>
+                    <td className="px-4 py-3 font-mono text-muted">{it.ageDays ?? 'UNVERIFIED'}</td>
+                    <td className="px-4 py-3 font-mono text-muted">{it.unitsFulfilledLast30Days}</td>
+                    <td className="px-4 py-3 font-mono text-muted">
+                      {it.inventoryTurnover !== null ? it.inventoryTurnover : 'INSUFFICIENT SALES HISTORY'}
+                    </td>
+                    <td className="px-4 py-3">
+                      <Badge variant={it.classification === 'DEAD_STOCK' ? 'danger' : 'warning'} className="text-[10px]">
+                        {it.classification}
+                      </Badge>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {activeTab === 'recommendations' && (
+        <div className="space-y-4">
+          <div className="p-3 rounded-lg border border-warning/30 bg-warning/10 flex items-center gap-2 text-xs text-text">
+            <ShieldAlert className="h-4 w-4 text-warning flex-shrink-0" />
+            <span>{reorderRecs?.disclaimer || 'Draft reorder recommendations only. Purchase Orders are never created automatically.'}</span>
+          </div>
+          <div className="rounded-lg border border-border/80 bg-surface overflow-x-auto">
+            <table className="w-full text-left text-xs min-w-[780px]">
+              <thead className="bg-surface/80 text-muted uppercase text-[10px] tracking-wider border-b border-border/80">
+                <tr>
+                  <th className="px-4 py-3 font-medium">Urgency</th>
+                  <th className="px-4 py-3 font-medium">Product / SKU</th>
+                  <th className="px-4 py-3 font-medium">Preferred Warehouse</th>
+                  <th className="px-4 py-3 font-medium">Suggested Qty</th>
+                  <th className="px-4 py-3 font-medium">Expected Landed Cost</th>
+                  <th className="px-4 py-3 font-medium">Confidence</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border/60">
+                {!reorderRecs?.recommendations?.length ? (
+                  <tr>
+                    <td colSpan={6} className="px-4 py-8 text-center text-muted">No reorder recommendations at this time.</td>
+                  </tr>
+                ) : (
+                  reorderRecs.recommendations.map((rec: any) => (
+                    <tr key={rec.inventoryItemId}>
+                      <td className="px-4 py-3">
+                        <Badge variant={rec.urgency === 'CRITICAL' ? 'danger' : 'warning'} className="text-[10px]">{rec.urgency}</Badge>
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="font-semibold text-text">{rec.productToReorder}</div>
+                        <div className="text-[10px] font-mono text-muted">{rec.sku}</div>
+                      </td>
+                      <td className="px-4 py-3 text-muted">{rec.preferredWarehouseName}</td>
+                      <td className="px-4 py-3 font-mono font-bold text-primary">{rec.suggestedQuantity} units</td>
+                      <td className="px-4 py-3 font-mono text-text">
+                        {rec.expectedLandedCost !== null ? `${rec.currency} ${rec.expectedLandedCost.toFixed(2)}` : 'UNKNOWN'}
+                      </td>
+                      <td className="px-4 py-3 font-mono text-text">{rec.evidenceConfidence}%</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {activeTab === 'discrepancies' && (
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+          <Card>
+            <CardContent className="p-4">
+              <span className="text-[10px] text-muted uppercase block">Damaged Units on Receipts</span>
+              <span className="text-2xl font-bold font-mono text-danger mt-1 block">
+                {reportsData?.discrepancies?.totalDamagedOnReceipts ?? 0}
+              </span>
+            </CardContent>
+          </Card>
+          <Card>
+            <CardContent className="p-4">
+              <span className="text-[10px] text-muted uppercase block">Missing Units on Receipts</span>
+              <span className="text-2xl font-bold font-mono text-warning mt-1 block">
+                {reportsData?.discrepancies?.totalMissingOnReceipts ?? 0}
+              </span>
+            </CardContent>
+          </Card>
+          <Card>
+            <CardContent className="p-4">
+              <span className="text-[10px] text-muted uppercase block">Net Manual Adjustment Delta</span>
+              <span className="text-2xl font-bold font-mono text-text mt-1 block">
+                {reportsData?.discrepancies?.netManualAdjustmentDelta ?? 0}
+              </span>
+            </CardContent>
+          </Card>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
       {/* MODALS                                                                    */}
       {/* ========================================================================= */}
 
@@ -1648,6 +2013,46 @@ export default function InventoryWarehousePage() {
           <div className="flex justify-end gap-2 pt-2 border-t border-border/80">
             <Button type="button" variant="outline" onClick={() => setShowReceiveTransferModal(false)}>Cancel</Button>
             <Button type="submit" disabled={receivingTransfer}>{receivingTransfer ? 'Confirming...' : 'Confirm Receipt'}</Button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Reserve Stock Modal */}
+      <Modal
+        isOpen={showReserveModal}
+        onClose={() => setShowReserveModal(false)}
+        title="Reserve Stock for Customer Order"
+        description="Atomically reserves available stock to prevent overselling."
+      >
+        <form onSubmit={handleCreateReservation} className="space-y-3">
+          <div>
+            <label className="block text-xs font-medium text-text mb-1">Inventory Item *</label>
+            <select required value={resvItemId} onChange={(e) => setResvItemId(e.target.value)} className="w-full bg-surface border border-border text-xs rounded px-2.5 py-2 text-text">
+              <option value="">Select SKU...</option>
+              {stockItems.map((it) => (
+                <option key={it._id} value={it._id}>
+                  {it.sku} (Available: {it.availableQuantity})
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-text mb-1">Order Reference *</label>
+              <Input required placeholder="ORD-10045" value={resvOrderRef} onChange={(e) => setResvOrderRef(e.target.value)} className="text-xs" />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-text mb-1">Quantity *</label>
+              <Input type="number" min="1" required value={resvQty} onChange={(e) => setResvQty(e.target.value)} className="text-xs" />
+            </div>
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-text mb-1">Notes</label>
+            <Input placeholder="Optional reservation notes..." value={resvNotes} onChange={(e) => setResvNotes(e.target.value)} className="text-xs" />
+          </div>
+          <div className="flex justify-end gap-2 pt-2 border-t border-border/80">
+            <Button type="button" variant="outline" onClick={() => setShowReserveModal(false)}>Cancel</Button>
+            <Button type="submit" disabled={savingResv}>{savingResv ? 'Reserving...' : 'Reserve Stock'}</Button>
           </div>
         </form>
       </Modal>

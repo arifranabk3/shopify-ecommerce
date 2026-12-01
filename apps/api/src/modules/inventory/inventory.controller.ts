@@ -9,7 +9,8 @@ import {
   StoreModel,
   PurchaseOrderModel,
   ProductResearchModel,
-  SupplierProductModel
+  SupplierProductModel,
+  StockReservationModel
 } from '@elvora/database';
 import {
   createWarehouseSchema,
@@ -22,7 +23,10 @@ import {
   reviewWarehouseTransferSchema,
   dispatchWarehouseTransferSchema,
   receiveWarehouseTransferSchema,
-  recordInventoryReceiptSchema
+  recordInventoryReceiptSchema,
+  createStockReservationSchema,
+  fulfillStockReservationSchema,
+  releaseOrCancelReservationSchema
 } from '@elvora/validation';
 import {
   ActorType,
@@ -37,7 +41,12 @@ import {
   calculateStockAging,
   canTransitionWarehouseTransferStatus,
   computeStockStatus,
-  generateReorderSuggestions
+  generateReorderSuggestions,
+  calculateStockAvailability,
+  calculateDetailedInventoryValuation,
+  analyzeStockIntelligence,
+  generateDetailedReorderRecommendations,
+  calculateSupplierOperationalReliability
 } from '@elvora/shared';
 import { AuditEngine } from '@elvora/audit-engine';
 import { ApprovalEngine } from '@elvora/approval-engine';
@@ -1980,5 +1989,667 @@ inventoryRouter.get('/reports', tenantMiddleware(), async (req: AuthenticatedReq
     });
   } catch (err: any) {
     return sendError(res, 'INTERNAL_ERROR', err?.message || 'Failed to generate inventory reports', [], 500);
+  }
+});
+
+// ============================================================================
+// 8. PHASE 2.10: STOCK AVAILABILITY ENGINE
+// ============================================================================
+
+/**
+ * GET /api/v1/inventory/availability
+ * Returns tenant- and warehouse-specific Stock Availability breakdown:
+ * Available Stock = Physical Stock - Reserved Stock - Damaged Stock
+ * (Incoming and in-transit stock are never included in available stock)
+ */
+inventoryRouter.get('/availability', tenantMiddleware(), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const orgObjId = new Types.ObjectId(req.organizationId!);
+    const { storeId, warehouseId, sku } = req.query;
+
+    const filter: Record<string, any> = { organizationId: orgObjId };
+    if (storeId && Types.ObjectId.isValid(storeId as string)) {
+      const storeExists = await StoreModel.exists({ _id: new Types.ObjectId(storeId as string), organizationId: orgObjId });
+      if (!storeExists) return sendError(res, 'STORE_NOT_FOUND', 'Store not found in active organization', [], 404);
+      filter.storeId = new Types.ObjectId(storeId as string);
+    }
+    if (warehouseId && Types.ObjectId.isValid(warehouseId as string)) {
+      const whExists = await WarehouseModel.exists({ _id: new Types.ObjectId(warehouseId as string), organizationId: orgObjId });
+      if (!whExists) return sendError(res, 'WAREHOUSE_NOT_FOUND', 'Warehouse not found in active organization', [], 404);
+      filter.warehouseId = new Types.ObjectId(warehouseId as string);
+    }
+    if (sku && typeof sku === 'string' && sku.trim()) {
+      filter.sku = new RegExp(sku.trim(), 'i');
+    }
+
+    const items = await InventoryItemModel.find(filter)
+      .populate('warehouseId', 'name code city country')
+      .populate('storeId', 'name slug currency')
+      .lean();
+
+    const breakdown = items.map((it: any) => {
+      const avail = it.availableQuantity ?? it.sellableQuantity ?? 0;
+      const resv = it.reservedQuantity ?? 0;
+      const dmg = it.damagedQuantity ?? 0;
+      const physicalStock = avail + resv + dmg;
+
+      const calc = calculateStockAvailability({
+        physicalStock,
+        reservedStock: resv,
+        damagedStock: dmg,
+        incomingStock: it.incomingQuantity ?? 0,
+        inTransitStock: it.inTransitQuantity ?? 0
+      });
+
+      return {
+        inventoryItemId: it._id,
+        sku: it.sku,
+        storeId: it.storeId,
+        warehouseId: it.warehouseId,
+        stockStatus: it.stockStatus,
+        reorderThreshold: it.reorderThreshold ?? 10,
+        ...calc
+      };
+    });
+
+    return sendSuccess(res, breakdown);
+  } catch (err: any) {
+    return sendError(res, 'INTERNAL_ERROR', err?.message || 'Failed to compute stock availability', [], 500);
+  }
+});
+
+// ============================================================================
+// 9. PHASE 2.10: STOCK RESERVATION WORKFLOWS
+// ============================================================================
+
+/**
+ * GET /api/v1/inventory/reservations
+ * Lists stock reservations for the active organization
+ */
+inventoryRouter.get('/reservations', tenantMiddleware(), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const orgObjId = new Types.ObjectId(req.organizationId!);
+    const { status, storeId, warehouseId } = req.query;
+
+    const filter: Record<string, any> = { organizationId: orgObjId };
+    if (status && status !== 'ALL') filter.status = status;
+    if (storeId && Types.ObjectId.isValid(storeId as string)) filter.storeId = new Types.ObjectId(storeId as string);
+    if (warehouseId && Types.ObjectId.isValid(warehouseId as string)) filter.warehouseId = new Types.ObjectId(warehouseId as string);
+
+    const reservations = await StockReservationModel.find(filter)
+      .sort({ createdAt: -1 })
+      .populate('warehouseId', 'name code')
+      .populate('storeId', 'name slug')
+      .populate('reservedBy', 'name email')
+      .lean();
+
+    return sendSuccess(res, reservations);
+  } catch (err: any) {
+    return sendError(res, 'INTERNAL_ERROR', err?.message || 'Failed to list stock reservations', [], 500);
+  }
+});
+
+/**
+ * POST /api/v1/inventory/reservations
+ * Atomically reserves available stock for a future customer order (prevents overselling)
+ */
+inventoryRouter.post(
+  '/reservations',
+  tenantMiddleware(OPERATOR_OR_HIGHER),
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const parsed = createStockReservationSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return sendError(
+          res,
+          'VALIDATION_ERROR',
+          parsed.error.errors[0]?.message || 'Invalid reservation payload',
+          parsed.error.errors,
+          400
+        );
+      }
+
+      const orgObjId = new Types.ObjectId(req.organizationId!);
+      const data = parsed.data;
+
+      const dupResv = await StockReservationModel.findOne({
+        organizationId: orgObjId,
+        reservationKey: data.reservationKey
+      }).lean();
+      if (dupResv) {
+        return sendError(
+          res,
+          'DUPLICATE_RESERVATION',
+          `Reservation with key '${data.reservationKey}' already exists`,
+          [{ existingReservationId: (dupResv as any)._id }],
+          409
+        );
+      }
+
+      // Atomic conditional deduction from availableQuantity -> reservedQuantity
+      const updatedItem = await InventoryItemModel.findOneAndUpdate(
+        {
+          _id: new Types.ObjectId(data.inventoryItemId),
+          organizationId: orgObjId,
+          availableQuantity: { $gte: data.quantity }
+        },
+        {
+          $inc: {
+            availableQuantity: -data.quantity,
+            sellableQuantity: -data.quantity,
+            reservedQuantity: data.quantity,
+            version: 1
+          }
+        },
+        { new: true }
+      );
+
+      if (!updatedItem) {
+        const exists = await InventoryItemModel.exists({
+          _id: new Types.ObjectId(data.inventoryItemId),
+          organizationId: orgObjId
+        });
+        if (!exists) {
+          return sendError(res, 'NOT_FOUND', 'Inventory item not found', [], 404);
+        }
+        return sendError(
+          res,
+          'INSUFFICIENT_STOCK',
+          `Insufficient available stock to reserve ${data.quantity} unit(s)`,
+          [],
+          409
+        );
+      }
+
+      const refreshedItem = await refreshItemStockStatus(updatedItem._id);
+      const prevAvailable = updatedItem.availableQuantity + data.quantity;
+
+      const reservation = await StockReservationModel.create({
+        organizationId: orgObjId,
+        storeId: updatedItem.storeId,
+        warehouseId: updatedItem.warehouseId || null,
+        inventoryItemId: updatedItem._id,
+        sku: updatedItem.sku,
+        orderReference: data.orderReference,
+        reservationKey: data.reservationKey,
+        quantity: data.quantity,
+        status: 'ACTIVE',
+        reservedBy: req.user!._id,
+        notes: data.notes,
+        expiresAt: data.expiresAt ? new Date(data.expiresAt) : null
+      });
+
+      const movement = await InventoryMovementModel.create({
+        organizationId: orgObjId,
+        storeId: updatedItem.storeId,
+        warehouseId: updatedItem.warehouseId || null,
+        inventoryItemId: updatedItem._id,
+        productId: updatedItem.productId || null,
+        productVariantId: updatedItem.productVariantId || null,
+        sku: updatedItem.sku,
+        movementKey: `RESV:${data.reservationKey}`,
+        movementType: InventoryMovementType.CUSTOMER_ORDER_RESERVED,
+        affectedField: 'availableQuantity',
+        quantity: -data.quantity,
+        previousQuantity: prevAvailable,
+        newQuantity: updatedItem.availableQuantity,
+        referenceType: 'StockReservation',
+        referenceId: reservation._id.toString(),
+        performedBy: req.user!._id,
+        reason: data.notes || `Reserved ${data.quantity} units for order ${data.orderReference}`,
+        occurredAt: new Date()
+      });
+
+      await AuditEngine.record({
+        organizationId: req.organizationId!,
+        storeId: updatedItem.storeId.toString(),
+        actorType: ActorType.USER,
+        actorId: req.user!._id.toString(),
+        action: 'INVENTORY_RESERVATION_CREATE',
+        resourceType: 'StockReservation',
+        resourceId: reservation._id.toString(),
+        result: AuditResult.SUCCESS,
+        metadata: {
+          sku: updatedItem.sku,
+          orderReference: data.orderReference,
+          quantity: data.quantity,
+          reservationKey: data.reservationKey
+        }
+      });
+
+      return sendSuccess(res, { reservation, item: refreshedItem, movement }, undefined, 201);
+    } catch (err: any) {
+      if (err?.code === 11000) {
+        return sendError(res, 'DUPLICATE_RESERVATION', 'Duplicate reservationKey detected', [], 409);
+      }
+      return sendError(res, 'INTERNAL_ERROR', err?.message || 'Failed to reserve stock', [], 500);
+    }
+  }
+);
+
+/**
+ * POST /api/v1/inventory/reservations/:id/fulfill
+ * Confirms full or partial fulfillment of a stock reservation
+ */
+inventoryRouter.post(
+  '/reservations/:id/fulfill',
+  tenantMiddleware(OPERATOR_OR_HIGHER),
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const { id } = req.params;
+      if (!Types.ObjectId.isValid(id)) return sendError(res, 'INVALID_ID', 'Malformed reservation identifier', [], 400);
+
+      const parsed = fulfillStockReservationSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return sendError(res, 'VALIDATION_ERROR', parsed.error.errors[0]?.message || 'Invalid fulfillment payload', parsed.error.errors, 400);
+      }
+
+      const orgObjId = new Types.ObjectId(req.organizationId!);
+      const data = parsed.data;
+
+      const dupMov = await InventoryMovementModel.findOne({
+        organizationId: orgObjId,
+        movementKey: `RESV_FULFILL:${data.fulfillmentKey}`
+      }).lean();
+      if (dupMov) return sendError(res, 'DUPLICATE_MOVEMENT', 'Fulfillment key already processed', [], 409);
+
+      const reservation = await StockReservationModel.findOne({ _id: new Types.ObjectId(id), organizationId: orgObjId });
+      if (!reservation) return sendError(res, 'NOT_FOUND', 'Stock reservation not found', [], 404);
+
+      if (!['ACTIVE', 'PARTIALLY_FULFILLED'].includes(reservation.status)) {
+        return sendError(res, 'INVALID_STATE', `Cannot fulfill reservation in '${reservation.status}' status`, [], 400);
+      }
+
+      const remainingToFulfill = reservation.quantity - reservation.fulfilledQuantity - reservation.releasedQuantity;
+      const fulfillQty = data.quantity ?? remainingToFulfill;
+      if (fulfillQty <= 0 || fulfillQty > remainingToFulfill) {
+        return sendError(
+          res,
+          'VALIDATION_ERROR',
+          `Fulfillment quantity (${fulfillQty}) exceeds remaining reserved quantity (${remainingToFulfill})`,
+          [],
+          400
+        );
+      }
+
+      const updatedItem = await InventoryItemModel.findOneAndUpdate(
+        {
+          _id: reservation.inventoryItemId,
+          organizationId: orgObjId,
+          reservedQuantity: { $gte: fulfillQty }
+        },
+        { $inc: { reservedQuantity: -fulfillQty, version: 1 } },
+        { new: true }
+      );
+      if (!updatedItem) {
+        return sendError(res, 'INSUFFICIENT_RESERVED_STOCK', 'Insufficient reserved stock for fulfillment', [], 409);
+      }
+
+      const refreshedItem = await refreshItemStockStatus(updatedItem._id);
+      const prevReserved = updatedItem.reservedQuantity + fulfillQty;
+
+      reservation.fulfilledQuantity += fulfillQty;
+      reservation.fulfilledBy = req.user!._id;
+      const newRemaining = reservation.quantity - reservation.fulfilledQuantity - reservation.releasedQuantity;
+      reservation.status = newRemaining === 0 ? 'FULFILLED' : 'PARTIALLY_FULFILLED';
+      await reservation.save();
+
+      const movement = await InventoryMovementModel.create({
+        organizationId: orgObjId,
+        storeId: updatedItem.storeId,
+        warehouseId: updatedItem.warehouseId || null,
+        inventoryItemId: updatedItem._id,
+        sku: updatedItem.sku,
+        movementKey: `RESV_FULFILL:${data.fulfillmentKey}`,
+        movementType: InventoryMovementType.ORDER_FULFILLED,
+        affectedField: 'reservedQuantity',
+        quantity: -fulfillQty,
+        previousQuantity: prevReserved,
+        newQuantity: updatedItem.reservedQuantity,
+        referenceType: 'StockReservation',
+        referenceId: reservation._id.toString(),
+        performedBy: req.user!._id,
+        reason: data.notes || `Fulfilled ${fulfillQty} unit(s) for order ${reservation.orderReference}`,
+        occurredAt: new Date()
+      });
+
+      await AuditEngine.record({
+        organizationId: req.organizationId!,
+        storeId: updatedItem.storeId.toString(),
+        actorType: ActorType.USER,
+        actorId: req.user!._id.toString(),
+        action: 'INVENTORY_RESERVATION_FULFILL',
+        resourceType: 'StockReservation',
+        resourceId: reservation._id.toString(),
+        result: AuditResult.SUCCESS,
+        metadata: { sku: updatedItem.sku, fulfillQty, status: reservation.status }
+      });
+
+      return sendSuccess(res, { reservation, item: refreshedItem, movement });
+    } catch (err: any) {
+      return sendError(res, 'INTERNAL_ERROR', err?.message || 'Failed to fulfill reservation', [], 500);
+    }
+  }
+);
+
+/**
+ * POST /api/v1/inventory/reservations/:id/release
+ * POST /api/v1/inventory/reservations/:id/cancel
+ * Releases remaining reserved stock back to available stock
+ */
+async function handleReleaseOrCancelReservation(req: AuthenticatedRequest, res: Response, mode: 'RELEASED' | 'CANCELLED') {
+  try {
+    const { id } = req.params;
+    if (!Types.ObjectId.isValid(id)) return sendError(res, 'INVALID_ID', 'Malformed reservation identifier', [], 400);
+
+    const parsed = releaseOrCancelReservationSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return sendError(res, 'VALIDATION_ERROR', parsed.error.errors[0]?.message || 'Invalid payload', parsed.error.errors, 400);
+    }
+
+    const orgObjId = new Types.ObjectId(req.organizationId!);
+    const data = parsed.data;
+
+    const dupMov = await InventoryMovementModel.findOne({
+      organizationId: orgObjId,
+      movementKey: `RESV_REL:${data.actionKey}`
+    }).lean();
+    if (dupMov) return sendError(res, 'DUPLICATE_MOVEMENT', 'Action key already processed', [], 409);
+
+    const reservation = await StockReservationModel.findOne({ _id: new Types.ObjectId(id), organizationId: orgObjId });
+    if (!reservation) return sendError(res, 'NOT_FOUND', 'Stock reservation not found', [], 404);
+
+    if (!['ACTIVE', 'PARTIALLY_FULFILLED'].includes(reservation.status)) {
+      return sendError(res, 'INVALID_STATE', `Cannot ${mode.toLowerCase()} reservation in '${reservation.status}' status`, [], 400);
+    }
+
+    const remainingToRelease = reservation.quantity - reservation.fulfilledQuantity - reservation.releasedQuantity;
+    if (remainingToRelease <= 0) {
+      return sendError(res, 'INVALID_STATE', 'No remaining reserved quantity to release', [], 400);
+    }
+
+    const updatedItem = await InventoryItemModel.findOneAndUpdate(
+      {
+        _id: reservation.inventoryItemId,
+        organizationId: orgObjId,
+        reservedQuantity: { $gte: remainingToRelease }
+      },
+      {
+        $inc: {
+          reservedQuantity: -remainingToRelease,
+          availableQuantity: remainingToRelease,
+          sellableQuantity: remainingToRelease,
+          version: 1
+        }
+      },
+      { new: true }
+    );
+    if (!updatedItem) {
+      return sendError(res, 'INSUFFICIENT_RESERVED_STOCK', 'Insufficient reserved stock to release', [], 409);
+    }
+
+    const refreshedItem = await refreshItemStockStatus(updatedItem._id);
+    const prevAvailable = updatedItem.availableQuantity - remainingToRelease;
+
+    reservation.releasedQuantity += remainingToRelease;
+    reservation.releasedBy = req.user!._id;
+    reservation.status = mode;
+    await reservation.save();
+
+    const movement = await InventoryMovementModel.create({
+      organizationId: orgObjId,
+      storeId: updatedItem.storeId,
+      warehouseId: updatedItem.warehouseId || null,
+      inventoryItemId: updatedItem._id,
+      sku: updatedItem.sku,
+      movementKey: `RESV_REL:${data.actionKey}`,
+      movementType: InventoryMovementType.ORDER_CANCELLED,
+      affectedField: 'availableQuantity',
+      quantity: remainingToRelease,
+      previousQuantity: prevAvailable,
+      newQuantity: updatedItem.availableQuantity,
+      referenceType: 'StockReservation',
+      referenceId: reservation._id.toString(),
+      performedBy: req.user!._id,
+      reason: data.reason,
+      occurredAt: new Date()
+    });
+
+    await AuditEngine.record({
+      organizationId: req.organizationId!,
+      storeId: updatedItem.storeId.toString(),
+      actorType: ActorType.USER,
+      actorId: req.user!._id.toString(),
+      action: mode === 'CANCELLED' ? 'INVENTORY_RESERVATION_CANCEL' : 'INVENTORY_RESERVATION_RELEASE',
+      resourceType: 'StockReservation',
+      resourceId: reservation._id.toString(),
+      result: AuditResult.SUCCESS,
+      metadata: { sku: updatedItem.sku, releasedQuantity: remainingToRelease, reason: data.reason }
+    });
+
+    return sendSuccess(res, { reservation, item: refreshedItem, movement });
+  } catch (err: any) {
+    return sendError(res, 'INTERNAL_ERROR', err?.message || 'Failed to update reservation', [], 500);
+  }
+}
+
+inventoryRouter.post('/reservations/:id/release', tenantMiddleware(OPERATOR_OR_HIGHER), (req, res) =>
+  handleReleaseOrCancelReservation(req, res, 'RELEASED')
+);
+inventoryRouter.post('/reservations/:id/cancel', tenantMiddleware(OPERATOR_OR_HIGHER), (req, res) =>
+  handleReleaseOrCancelReservation(req, res, 'CANCELLED')
+);
+
+// ============================================================================
+// 10. PHASE 2.10: VALUATION, STOCK INTELLIGENCE & REORDER RECOMMENDATIONS
+// ============================================================================
+
+/**
+ * GET /api/v1/inventory/valuation
+ * Warehouse-level and Store-level valuation; never mixes currencies without explicit exchangeRates
+ */
+inventoryRouter.get('/valuation', tenantMiddleware(), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const orgObjId = new Types.ObjectId(req.organizationId!);
+    const { storeId, warehouseId, targetCurrency, exchangeRates } = req.query;
+
+    const filter: Record<string, any> = { organizationId: orgObjId };
+    if (storeId && Types.ObjectId.isValid(storeId as string)) filter.storeId = new Types.ObjectId(storeId as string);
+    if (warehouseId && Types.ObjectId.isValid(warehouseId as string)) filter.warehouseId = new Types.ObjectId(warehouseId as string);
+
+    const items = await InventoryItemModel.find(filter)
+      .populate('warehouseId', 'name code')
+      .populate('storeId', 'name slug')
+      .lean();
+
+    let parsedRates: Record<string, number> | undefined;
+    if (exchangeRates && typeof exchangeRates === 'string') {
+      try {
+        parsedRates = JSON.parse(exchangeRates);
+      } catch {
+        return sendError(res, 'VALIDATION_ERROR', 'exchangeRates must be valid JSON', [], 400);
+      }
+    }
+
+    try {
+      const valuation = calculateDetailedInventoryValuation(
+        items.map((it: any) => {
+          const avail = it.availableQuantity ?? it.sellableQuantity ?? 0;
+          const resv = it.reservedQuantity ?? 0;
+          const dmg = it.damagedQuantity ?? 0;
+          return {
+            sku: it.sku,
+            storeId: it.storeId?._id?.toString() || it.storeId?.toString() || 'UNKNOWN',
+            storeName: it.storeId?.name || 'Store',
+            warehouseId: it.warehouseId?._id?.toString() || null,
+            warehouseName: it.warehouseId?.name || 'Store Default Ledger',
+            physicalStock: avail + resv + dmg,
+            availableStock: avail,
+            reservedStock: resv,
+            damagedStock: dmg,
+            unitAcquisitionCost: it.unitCost ?? 0,
+            currency: it.currency || 'USD'
+          };
+        }),
+        typeof targetCurrency === 'string' && targetCurrency.trim() ? targetCurrency.trim() : undefined,
+        parsedRates
+      );
+      return sendSuccess(res, valuation);
+    } catch (calcErr: any) {
+      return sendError(res, 'CURRENCY_MISMATCH', calcErr.message, [], 400);
+    }
+  } catch (err: any) {
+    return sendError(res, 'INTERNAL_ERROR', err?.message || 'Failed to compute inventory valuation', [], 500);
+  }
+});
+
+/**
+ * GET /api/v1/inventory/intelligence
+ * Slow-moving, dead stock, safety stock, reorder point, and sales-backed inventory turnover
+ */
+inventoryRouter.get('/intelligence', tenantMiddleware(), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const orgObjId = new Types.ObjectId(req.organizationId!);
+    const { storeId, warehouseId } = req.query;
+
+    const filter: Record<string, any> = { organizationId: orgObjId };
+    if (storeId && Types.ObjectId.isValid(storeId as string)) filter.storeId = new Types.ObjectId(storeId as string);
+    if (warehouseId && Types.ObjectId.isValid(warehouseId as string)) filter.warehouseId = new Types.ObjectId(warehouseId as string);
+
+    const ninetyDaysAgo = new Date(Date.now() - 90 * 86400000);
+    const thirtyDaysAgo = new Date(Date.now() - 30 * 86400000);
+
+    const [items, fulfilledMovements] = await Promise.all([
+      InventoryItemModel.find(filter).populate('warehouseId', 'name code').lean(),
+      InventoryMovementModel.find({
+        organizationId: orgObjId,
+        movementType: InventoryMovementType.ORDER_FULFILLED,
+        occurredAt: { $gte: ninetyDaysAgo }
+      }).lean()
+    ]);
+
+    const salesMap = new Map<string, { d30: number; d90: number; hasSales: boolean }>();
+    for (const m of fulfilledMovements as any[]) {
+      const key = m.inventoryItemId.toString();
+      const entry = salesMap.get(key) || { d30: 0, d90: 0, hasSales: false };
+      const units = Math.abs(m.quantity || 0);
+      entry.d90 += units;
+      if (new Date(m.occurredAt) >= thirtyDaysAgo) entry.d30 += units;
+      entry.hasSales = true;
+      salesMap.set(key, entry);
+    }
+
+    const report = analyzeStockIntelligence(
+      items.map((it: any) => {
+        const sales = salesMap.get(it._id.toString()) || { d30: 0, d90: 0, hasSales: false };
+        return {
+          inventoryItemId: it._id.toString(),
+          sku: it.sku,
+          warehouseId: it.warehouseId?._id?.toString() || null,
+          warehouseName: it.warehouseId?.name || 'Store Default Ledger',
+          storeId: it.storeId.toString(),
+          availableStock: it.availableQuantity ?? it.sellableQuantity ?? 0,
+          reservedStock: it.reservedQuantity ?? 0,
+          damagedStock: it.damagedQuantity ?? 0,
+          incomingStock: it.incomingQuantity ?? 0,
+          inTransitStock: it.inTransitQuantity ?? 0,
+          reorderPoint: it.reorderThreshold ?? 10,
+          unitCost: it.unitCost ?? 0,
+          currency: it.currency || 'USD',
+          lastStockVerificationAt: it.lastStockVerificationAt,
+          lastVerifiedReceiptAt: it.lastVerifiedReceiptAt,
+          unitsFulfilledLast30Days: sales.d30,
+          unitsFulfilledLast90Days: sales.d90,
+          hasSalesHistory: sales.hasSales
+        };
+      })
+    );
+
+    return sendSuccess(res, report);
+  } catch (err: any) {
+    return sendError(res, 'INTERNAL_ERROR', err?.message || 'Failed to compute stock intelligence', [], 500);
+  }
+});
+
+/**
+ * GET /api/v1/inventory/reorder-recommendations
+ * Draft-only reorder recommendations with supplier options, expected landed cost & confidence
+ */
+inventoryRouter.get('/reorder-recommendations', tenantMiddleware(), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const orgObjId = new Types.ObjectId(req.organizationId!);
+    const { storeId, warehouseId } = req.query;
+
+    const filter: Record<string, any> = { organizationId: orgObjId };
+    if (storeId && Types.ObjectId.isValid(storeId as string)) filter.storeId = new Types.ObjectId(storeId as string);
+    if (warehouseId && Types.ObjectId.isValid(warehouseId as string)) filter.warehouseId = new Types.ObjectId(warehouseId as string);
+
+    const [items, supplierProducts, fulfilledMovements] = await Promise.all([
+      InventoryItemModel.find(filter)
+        .populate('warehouseId', 'name code')
+        .populate('productId', 'title')
+        .lean(),
+      SupplierProductModel.find({ organizationId: orgObjId })
+        .populate('supplierId', 'name verificationStatus performanceMetrics')
+        .lean(),
+      InventoryMovementModel.find({
+        organizationId: orgObjId,
+        movementType: InventoryMovementType.ORDER_FULFILLED
+      })
+        .select('inventoryItemId')
+        .lean()
+    ]);
+
+    const hasSalesSet = new Set(fulfilledMovements.map((m: any) => m.inventoryItemId.toString()));
+    const supplierOptionsBySku: Record<string, any[]> = {};
+
+    for (const sp of supplierProducts as any[]) {
+      const skuKey = sp.supplierSku;
+      if (!skuKey) continue;
+      if (!supplierOptionsBySku[skuKey]) supplierOptionsBySku[skuKey] = [];
+      const sup = sp.supplierId;
+      const rel = sup?.performanceMetrics
+        ? calculateSupplierOperationalReliability(sup.performanceMetrics)
+        : null;
+      const unitCost = sp.productCost ?? null;
+      const shippingCost = sp.shippingCost ?? null;
+      const expectedLandedCost =
+        unitCost !== null && shippingCost !== null ? Number((unitCost + shippingCost).toFixed(2)) : unitCost;
+
+      supplierOptionsBySku[skuKey].push({
+        supplierId: sup?._id?.toString() || '',
+        supplierName: sup?.name || 'Supplier',
+        supplierProductId: sp._id.toString(),
+        unitCost,
+        shippingCost,
+        expectedLandedCost,
+        currency: sp.currency || 'USD',
+        verificationStatus: sup?.verificationStatus || 'UNVERIFIED',
+        reliabilityScore: rel?.operationalReliabilityScore ?? null
+      });
+    }
+
+    const result = generateDetailedReorderRecommendations(
+      items.map((it: any) => ({
+        inventoryItemId: it._id.toString(),
+        productTitle: it.productId?.title || it.sku,
+        sku: it.sku,
+        warehouseId: it.warehouseId?._id?.toString() || null,
+        warehouseName: it.warehouseId?.name || 'Store Default Ledger',
+        availableStock: it.availableQuantity ?? it.sellableQuantity ?? 0,
+        reservedStock: it.reservedQuantity ?? 0,
+        incomingStock: it.incomingQuantity ?? 0,
+        inTransitStock: it.inTransitQuantity ?? 0,
+        reorderPoint: it.reorderThreshold ?? 10,
+        unitCost: it.unitCost ?? 0,
+        currency: it.currency || 'USD',
+        hasSalesHistory: hasSalesSet.has(it._id.toString())
+      })),
+      supplierOptionsBySku
+    );
+
+    return sendSuccess(res, result);
+  } catch (err: any) {
+    return sendError(res, 'INTERNAL_ERROR', err?.message || 'Failed to generate reorder recommendations', [], 500);
   }
 });

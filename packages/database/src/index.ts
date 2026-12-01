@@ -21,4 +21,5 @@ export * from './models/inventory-item.model';
 export * from './models/warehouse.model';
 export * from './models/inventory-movement.model';
 export * from './models/warehouse-transfer.model';
+export * from './models/stock-reservation.model';
 export * from './connection';
