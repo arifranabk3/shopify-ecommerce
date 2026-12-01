@@ -12,3 +12,8 @@ build/
 coverage/
 .DS_Store
 Thumbs.db
+
+# Encrypted local database backups (never commit)
+backups/
+*.gz.enc
+*.gz.enc.sha256

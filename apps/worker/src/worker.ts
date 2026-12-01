@@ -107,7 +107,7 @@ async function start() {
   try {
     await connectDatabase(mongodbUri);
     logStructured('INFO', 'Worker initialized and connected to database', {
-      mongodbUri,
+      databaseConnected: true,
       pollIntervalMs,
       registeredJobTypes: JobEngine.getRegisteredTypes()
     });
