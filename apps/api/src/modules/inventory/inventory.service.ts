@@ -1,4 +1,4 @@
-import { Types } from 'mongoose';
+import mongoose, { Types } from 'mongoose';
 import {
   WarehouseModel,
   InventoryItemModel,
@@ -16,6 +16,7 @@ import {
   PurchaseOrderStatus,
   WarehouseStatus,
   calculateInventoryReceiptAdjustment,
+  calculateWeightedAverageCost,
   computeStockStatus
 } from '@elvora/shared';
 import { AuditEngine } from '@elvora/audit-engine';
@@ -44,8 +45,8 @@ export async function generateNextTransferNumber(organizationId: string): Promis
   return `${prefix}${String(count + 1).padStart(4, '0')}`;
 }
 
-export async function refreshItemStockStatus(itemId: Types.ObjectId | string) {
-  const item = await InventoryItemModel.findById(itemId);
+export async function refreshItemStockStatus(itemId: Types.ObjectId | string, session?: mongoose.ClientSession) {
+  const item = await InventoryItemModel.findById(itemId).session(session ?? null);
   if (!item) return null;
 
   const computedStatus = computeStockStatus({
@@ -60,7 +61,7 @@ export async function refreshItemStockStatus(itemId: Types.ObjectId | string) {
   if (item.stockStatus !== computedStatus || item.sellableQuantity !== item.availableQuantity) {
     item.stockStatus = computedStatus;
     item.sellableQuantity = item.availableQuantity;
-    await item.save();
+    await item.save({ session });
   }
   return item;
 }
@@ -229,6 +230,7 @@ export async function recordVerifiedPurchaseOrderReceipt(params: RecordPOReceipt
       reorderThreshold: 10,
       unitCost: po.unitCost,
       currency: po.currency,
+      costBasisSource: 'WEIGHTED_AVERAGE',
       stockStatus: initialStatus,
       lastVerifiedReceiptAt: receivedAt,
       lastStockVerificationAt: receivedAt,
@@ -247,6 +249,20 @@ export async function recordVerifiedPurchaseOrderReceipt(params: RecordPOReceipt
       reorderThreshold: inventoryItem.reorderThreshold
     });
 
+    const existingPhysicalQty =
+      (inventoryItem.availableQuantity || 0) +
+      (inventoryItem.reservedQuantity || 0) +
+      (inventoryItem.damagedQuantity || 0);
+    const weightedUnitCost =
+      params.acceptedQuantity > 0
+        ? calculateWeightedAverageCost({
+            existingQuantity: existingPhysicalQty,
+            existingUnitCost: inventoryItem.unitCost || 0,
+            newReceiptQuantity: params.acceptedQuantity,
+            newReceiptUnitCost: po.unitCost
+          })
+        : inventoryItem.unitCost || 0;
+
     const updated = await InventoryItemModel.findOneAndUpdate(
       { _id: inventoryItem._id, organizationId: orgObjId },
       {
@@ -259,8 +275,9 @@ export async function recordVerifiedPurchaseOrderReceipt(params: RecordPOReceipt
         },
         $set: {
           incomingQuantity: nextIncoming,
-          unitCost: po.unitCost,
+          unitCost: weightedUnitCost,
           currency: po.currency,
+          costBasisSource: 'WEIGHTED_AVERAGE',
           stockStatus: nextStatus,
           lastVerifiedReceiptAt: receivedAt,
           lastStockVerificationAt: receivedAt
@@ -277,6 +294,7 @@ export async function recordVerifiedPurchaseOrderReceipt(params: RecordPOReceipt
     purchaseOrderId: po._id,
     supplierId: po.supplierId,
     supplierProductId: po.supplierProductId,
+    productId,
     sku: po.sku,
     receiptKey: params.receiptKey,
     fulfillmentEventId:
@@ -286,6 +304,11 @@ export async function recordVerifiedPurchaseOrderReceipt(params: RecordPOReceipt
     acceptedQuantity: params.acceptedQuantity,
     damagedQuantity: params.damagedQuantity,
     missingQuantity: params.missingQuantity,
+    receivedQuantity: params.acceptedQuantity,
+    remainingQuantity: params.acceptedQuantity,
+    unitAcquisitionCost: po.unitCost,
+    currency: po.currency,
+    costCalculationMethod: 'WEIGHTED_AVERAGE',
     warehouseId: resolvedWarehouseId,
     warehouseLocation: resolvedWarehouseLocation,
     inspectionNotes: params.inspectionNotes,
@@ -426,5 +449,107 @@ export async function recordVerifiedPurchaseOrderReceipt(params: RecordPOReceipt
     purchaseOrder: po,
     remainingQuantity: adjustment.remainingQuantity,
     supplierPerformanceMetrics: updatedMetrics
+  };
+}
+
+export interface CostHistoryMigrationResult {
+  dryRun: boolean;
+  scannedCount: number;
+  migratedFromReceiptsCount: number;
+  markedHistoricalCount: number;
+  markedUnknownCount: number;
+  skippedAlreadyMigratedCount: number;
+  totalReconciledValue: number;
+}
+
+/**
+ * Idempotent, dry-run-capable migration for existing InventoryItem records
+ * without receipt-level cost history.
+ */
+export async function migrateInventoryCostHistory(params: {
+  organizationId?: string;
+  dryRun?: boolean;
+}): Promise<CostHistoryMigrationResult> {
+  const dryRun = Boolean(params.dryRun);
+  const filter: Record<string, any> = {};
+  if (params.organizationId) {
+    filter.organizationId = new Types.ObjectId(params.organizationId);
+  }
+
+  const items = await InventoryItemModel.find(filter).lean();
+  let migratedFromReceiptsCount = 0;
+  let markedHistoricalCount = 0;
+  let markedUnknownCount = 0;
+  let skippedAlreadyMigratedCount = 0;
+  let totalReconciledValue = 0;
+
+  for (const item of items as any[]) {
+    const physicalQty = (item.availableQuantity || 0) + (item.reservedQuantity || 0) + (item.damagedQuantity || 0);
+    if (item.costBasisSource === 'WEIGHTED_AVERAGE' || item.costBasisSource === 'MIGRATED_HISTORICAL') {
+      skippedAlreadyMigratedCount += 1;
+      totalReconciledValue += physicalQty * (item.unitCost || 0);
+      continue;
+    }
+
+    const receipts = await InventoryReceiptModel.find({
+      organizationId: item.organizationId,
+      storeId: item.storeId,
+      warehouseId: item.warehouseId || null,
+      sku: item.sku,
+      unitAcquisitionCost: { $ne: null }
+    }).lean();
+
+    if (receipts.length > 0) {
+      let runningQty = 0;
+      let runningCost = 0;
+      for (const r of receipts as any[]) {
+        const rQty = r.receivedQuantity ?? r.acceptedQuantity ?? 0;
+        const rCost = r.unitAcquisitionCost ?? 0;
+        if (rQty > 0) {
+          runningCost = calculateWeightedAverageCost({
+            existingQuantity: runningQty,
+            existingUnitCost: runningCost,
+            newReceiptQuantity: rQty,
+            newReceiptUnitCost: rCost
+          });
+          runningQty += rQty;
+        }
+      }
+      if (!dryRun) {
+        await InventoryItemModel.updateOne(
+          { _id: item._id },
+          { $set: { unitCost: runningCost, costBasisSource: 'WEIGHTED_AVERAGE' } }
+        );
+      }
+      migratedFromReceiptsCount += 1;
+      totalReconciledValue += physicalQty * runningCost;
+    } else if ((item.unitCost || 0) > 0) {
+      if (!dryRun) {
+        await InventoryItemModel.updateOne(
+          { _id: item._id },
+          { $set: { costBasisSource: 'MIGRATED_HISTORICAL' } }
+        );
+      }
+      markedHistoricalCount += 1;
+      totalReconciledValue += physicalQty * (item.unitCost || 0);
+    } else {
+      if (!dryRun) {
+        await InventoryItemModel.updateOne(
+          { _id: item._id },
+          { $set: { costBasisSource: 'UNKNOWN' } }
+        );
+      }
+      markedUnknownCount += 1;
+    }
+  }
+
+  return {
+    dryRun,
+    scannedCount: items.length,
+    migratedFromReceiptsCount,
+    markedHistoricalCount,
+    markedUnknownCount,
+    skippedAlreadyMigratedCount,
+    totalReconciledValue: Number(totalReconciledValue.toFixed(2))
   };
 }
