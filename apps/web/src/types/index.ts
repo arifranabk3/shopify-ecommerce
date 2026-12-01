@@ -35,6 +35,7 @@ export interface Store {
   updatedAt: string;
 }
 
+
 export interface ApprovalRequest {
   id: string;
   organizationId: string;
@@ -54,6 +55,7 @@ export interface ApprovalRequest {
   createdAt: string;
   updatedAt: string;
 }
+
 
 export interface ActivityLog {
   id: string;
@@ -91,6 +93,7 @@ export interface ProductResearchItem {
   createdAt: string;
   updatedAt: string;
 }
+
 
 export interface VerificationChecklistItem {
   verified: boolean;
@@ -159,6 +162,7 @@ export interface SupplierItem {
   updatedAt: string;
 }
 
+
 export interface SupplierProductItem {
   _id?: string;
   id: string;
@@ -197,6 +201,7 @@ export interface SupplierProductItem {
   createdAt: string;
   updatedAt: string;
 }
+
 
 export interface ProductCostAnalysisItem {
   _id?: string;
@@ -426,4 +431,285 @@ export interface SourcingDecisionItem {
   updatedAt: string;
 }
 
+
+
+
+
+export type PurchaseOrderStatusType =
+  | 'DRAFT'
+  | 'PENDING_APPROVAL'
+  | 'APPROVED'
+  | 'SUBMITTED_TO_SUPPLIER'
+  | 'CONFIRMED'
+  | 'PARTIALLY_FULFILLED'
+  | 'FULFILLED'
+  | 'CANCELLED'
+  | 'REJECTED';
+
+export type FulfillmentEventTypeName =
+  | 'ORDER_CONFIRMED'
+  | 'PROCESSING'
+  | 'DISPATCHED'
+  | 'IN_TRANSIT'
+  | 'DELIVERED'
+  | 'DELAYED'
+  | 'PARTIAL_FULFILLMENT'
+  | 'FAILED_DELIVERY'
+  | 'CANCELLED'
+  | 'REFUNDED';
+
+export interface POApprovalRecordItem {
+  action: 'APPROVED' | 'REJECTED' | 'INVALIDATED';
+  approverId: { _id?: string; name?: string; email?: string } | string;
+  approvedAt: string;
+  approvedAmount: number;
+  currency: string;
+  reason: string;
+  approvalRequestId?: string;
+  auditLogId?: string;
+  invalidatedAt?: string;
+  invalidationReason?: string;
+}
+
+export interface POStatusHistoryItem {
+  fromStatus: PurchaseOrderStatusType | null;
+  toStatus: PurchaseOrderStatusType;
+  changedBy: { _id?: string; name?: string; email?: string } | string;
+  reason?: string;
+  changedAt: string;
+}
+
+export interface FulfillmentEventItem {
+  _id?: string;
+  id?: string;
+  eventKey: string;
+  eventType: FulfillmentEventTypeName;
+  trackingNumber?: string;
+  shippingCarrier?: string;
+  quantityFulfilled?: number;
+  actualDeliveryDate?: string | null;
+  estimatedDeliveryDate?: string | null;
+  isDelayed?: boolean;
+  notes?: string;
+  recordedBy?: { _id?: string; name?: string; email?: string } | string;
+  occurredAt: string;
+  createdAt: string;
+}
+
+export interface InventoryReceiptItem {
+  _id?: string;
+  id?: string;
+  receiptKey: string;
+  sku: string;
+  acceptedQuantity: number;
+  damagedQuantity: number;
+  missingQuantity: number;
+  warehouseLocation?: string;
+  inspectionNotes?: string;
+  verifiedBy?: { _id?: string; name?: string; email?: string } | string;
+  receivedAt: string;
+  previousSellableQuantity: number;
+  newSellableQuantity: number;
+  createdAt: string;
+}
+
+export interface InventoryLedgerItem {
+  _id?: string;
+  sku: string;
+  storeId?: { _id?: string; name?: string; currency?: string } | string;
+  sellableQuantity: number;
+  damagedQuantity: number;
+  missingQuantity: number;
+  lastVerifiedReceiptAt?: string | null;
+}
+
+export interface PurchaseOrderItem {
+  _id?: string;
+  id?: string;
+  poNumber: string;
+  organizationId: string;
+  storeId: { _id?: string; id?: string; name?: string; currency?: string; country?: string } | string;
+  supplierId: { _id?: string; id?: string; name?: string; country?: string; verificationStatus?: string } | string;
+  supplierProductId: { _id?: string; id?: string; supplierSku?: string; productCost?: number; shippingCost?: number; currency?: string } | string;
+  sourcingDecisionId?: { _id?: string; status?: string; overallRiskLevel?: string; decisionReason?: string } | string;
+  sku: string;
+  selectedVariant?: {
+    color?: string;
+    size?: string;
+    material?: string;
+    label?: string;
+  };
+  quantity: number;
+  unitCost: number;
+  shippingCost: number;
+  additionalCosts?: {
+    packaging?: number;
+    dutyTariff?: number;
+    insurance?: number;
+    inspection?: number;
+    other?: number;
+  };
+  additionalCostsTotal: number;
+  totalPurchaseCost: number;
+  currency: string;
+  expectedDeliveryDate?: string | null;
+  actualDeliveryDate?: string | null;
+  supplierReferenceNumber?: string;
+  submissionChannel?: string;
+  status: PurchaseOrderStatusType;
+  fulfillmentStatus: string;
+  trackingNumber?: string;
+  shippingCarrier?: string;
+  fulfilledQuantity: number;
+  receivedAcceptedQuantity: number;
+  receivedDamagedQuantity: number;
+  receivedMissingQuantity: number;
+  createdBy?: { _id?: string; name?: string; email?: string } | string;
+  approvedBy?: { _id?: string; name?: string; email?: string } | string | null;
+  approvedAt?: string | null;
+  approvalRequestId?: { _id?: string; status?: string; riskLevel?: string; payloadHash?: string } | string | null;
+  approvalRecord?: POApprovalRecordItem | null;
+  approvalHistory: POApprovalRecordItem[];
+  submittedToSupplierAt?: string | null;
+  cancelledAt?: string | null;
+  cancellationReason?: string;
+  isRefunded?: boolean;
+  notes?: string;
+  statusHistory: POStatusHistoryItem[];
+  fulfillmentEvents?: FulfillmentEventItem[];
+  receipts?: InventoryReceiptItem[];
+  currentInventory?: InventoryLedgerItem;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type StockStatusType =
+  | 'IN_STOCK'
+  | 'LOW_STOCK'
+  | 'OUT_OF_STOCK'
+  | 'RESERVED'
+  | 'DAMAGED'
+  | 'IN_TRANSIT';
+
+export type InventoryMovementTypeStr =
+  | 'PURCHASE_RECEIVED'
+  | 'CUSTOMER_ORDER_RESERVED'
+  | 'ORDER_FULFILLED'
+  | 'ORDER_CANCELLED'
+  | 'RETURN_RECEIVED'
+  | 'DAMAGED'
+  | 'MANUAL_ADJUSTMENT'
+  | 'WAREHOUSE_TRANSFER';
+
+export type WarehouseTransferStatusType =
+  | 'DRAFT'
+  | 'PENDING_APPROVAL'
+  | 'APPROVED'
+  | 'DISPATCHED'
+  | 'RECEIVED'
+  | 'REJECTED'
+  | 'CANCELLED';
+
+export interface WarehouseItem {
+  _id: string;
+  organizationId: string;
+  storeIds: Array<{ _id?: string; id?: string; name?: string; slug?: string; country?: string; currency?: string } | string>;
+  code: string;
+  name: string;
+  country: string;
+  city: string;
+  address?: string;
+  warehouseType: 'OWN_WAREHOUSE' | 'THIRD_PARTY_3PL' | 'SUPPLIER_WAREHOUSE' | 'FULFILLMENT_CENTER' | 'RETAIL_BACKROOM';
+  status: 'ACTIVE' | 'INACTIVE';
+  capacity?: number | null;
+  managerId?: { _id?: string; name?: string; email?: string } | string | null;
+  managerName?: string;
+  contactEmail?: string;
+  contactPhone?: string;
+  isDefault: boolean;
+  notes?: string;
+  stockSummary?: {
+    skuCount: number;
+    availableUnits: number;
+    reservedUnits: number;
+    damagedUnits: number;
+    inTransitUnits: number;
+  };
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface InventoryStockItem {
+  _id: string;
+  organizationId: string;
+  storeId: { _id?: string; name?: string; slug?: string; country?: string; currency?: string } | string;
+  warehouseId?: { _id?: string; name?: string; code?: string; city?: string; country?: string; status?: string } | string | null;
+  productId?: { _id?: string; title?: string; category?: string } | string | null;
+  productVariantId?: string | null;
+  sku: string;
+  availableQuantity: number;
+  sellableQuantity: number;
+  reservedQuantity: number;
+  incomingQuantity: number;
+  damagedQuantity: number;
+  inTransitQuantity: number;
+  missingQuantity: number;
+  reorderThreshold: number;
+  unitCost: number;
+  currency: string;
+  stockStatus: StockStatusType;
+  lastVerifiedReceiptAt?: string | null;
+  lastStockVerificationAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface InventoryMovementItem {
+  _id: string;
+  organizationId: string;
+  storeId?: { _id?: string; name?: string; slug?: string } | string;
+  warehouseId?: { _id?: string; name?: string; code?: string; city?: string; country?: string } | string | null;
+  inventoryItemId: string;
+  sku: string;
+  movementKey: string;
+  movementType: InventoryMovementTypeStr;
+  affectedField: string;
+  quantity: number;
+  previousQuantity: number;
+  newQuantity: number;
+  referenceType?: string;
+  referenceId?: string;
+  performedBy?: { _id?: string; name?: string; email?: string } | string;
+  reason: string;
+  occurredAt: string;
+  createdAt: string;
+}
+
+export interface WarehouseTransferItem {
+  _id: string;
+  transferNumber: string;
+  storeId: { _id?: string; name?: string; slug?: string } | string;
+  sourceWarehouseId: { _id?: string; name?: string; code?: string; city?: string; country?: string } | string;
+  destinationWarehouseId: { _id?: string; name?: string; code?: string; city?: string; country?: string } | string;
+  sku: string;
+  quantity: number;
+  status: WarehouseTransferStatusType;
+  reason: string;
+  notes?: string;
+  requestedBy?: { _id?: string; name?: string; email?: string } | string;
+  approvedBy?: { _id?: string; name?: string; email?: string } | string | null;
+  approvedAt?: string | null;
+  approvalReason?: string;
+  dispatchedBy?: { _id?: string; name?: string; email?: string } | string | null;
+  dispatchedAt?: string | null;
+  trackingNumber?: string;
+  carrier?: string;
+  receivedBy?: { _id?: string; name?: string; email?: string } | string | null;
+  receivedAt?: string | null;
+  acceptedQuantity: number;
+  damagedQuantity: number;
+  missingQuantity: number;
+  createdAt: string;
+  updatedAt: string;
+}
 

@@ -12,6 +12,8 @@ import { approvalRouter } from './modules/approvals/approval.controller';
 import { activityRouter } from './modules/activity/activity.controller';
 import { healthRouter } from './modules/health/health.controller';
 import { productIntelligenceRouter } from './modules/products/product-intelligence.controller';
+import { purchaseOrderRouter } from './modules/purchase-orders/purchase-order.controller';
+import { inventoryRouter } from './modules/inventory/inventory.controller';
 import { openApiSpec } from '@elvora/api-contracts';
 import { config } from './config/env';
 
@@ -72,10 +74,14 @@ export function createApp() {
   apiV1.use('/activity', activityRouter);
   apiV1.use('/health', healthRouter);
   apiV1.use('/product-intelligence', productIntelligenceRouter);
+  apiV1.use('/purchase-orders', purchaseOrderRouter);
+  apiV1.use('/inventory', inventoryRouter);
 
   app.use('/api/v1', apiV1);
-  // Also support root /api/product-intelligence path per API contract specifications
+  // Also support root /api/product-intelligence, /api/purchase-orders, and /api/inventory paths per API contract specifications
   app.use('/api/product-intelligence', productIntelligenceRouter);
+  app.use('/api/purchase-orders', purchaseOrderRouter);
+  app.use('/api/inventory', inventoryRouter);
 
   // Error handling middleware for CORS, CSRF, and uncaught exceptions
   app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {

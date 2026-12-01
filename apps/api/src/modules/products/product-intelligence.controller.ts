@@ -1775,9 +1775,9 @@ productIntelligenceRouter.post('/sourcing-decisions/:decisionId/review', tenantM
     if (decision.approvalRequestId) {
       try {
         if (action === 'APPROVE') {
-          await ApprovalEngine.approve(decision.approvalRequestId.toString(), req.user!._id.toString());
+          await ApprovalEngine.approve(decision.approvalRequestId.toString(), req.user!._id.toString(), userRole);
         } else {
-          await ApprovalEngine.reject(decision.approvalRequestId.toString(), req.user!._id.toString(), notes || 'Procurement decision rejected');
+          await ApprovalEngine.reject(decision.approvalRequestId.toString(), req.user!._id.toString(), userRole);
         }
       } catch (err: any) {
         // Log non-fatal error if approval engine already resolved
@@ -1806,6 +1806,58 @@ productIntelligenceRouter.post('/sourcing-decisions/:decisionId/review', tenantM
     return sendSuccess(res, decision);
   } catch (err: any) {
     return sendError(res, 'INTERNAL_ERROR', err?.message || 'Failed to review sourcing decision', [], 500);
+  }
+});
+
+/**
+ * GET /api/product-intelligence/sourcing-decisions
+ * Lists all organization-scoped sourcing decisions (supports ?status=APPROVED)
+ */
+productIntelligenceRouter.get('/sourcing-decisions', tenantMiddleware(), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const query: any = { organizationId: new Types.ObjectId(req.organizationId!) };
+    if (req.query.status) {
+      query.status = req.query.status;
+    }
+    if (req.query.supplierId && Types.ObjectId.isValid(req.query.supplierId as string)) {
+      query.selectedSupplierId = new Types.ObjectId(req.query.supplierId as string);
+    }
+
+    const decisions = await SourcingDecisionModel.find(query)
+      .sort({ createdAt: -1 })
+      .limit(100)
+      .populate('researchId', 'title category')
+      .populate('selectedSupplierId', 'name country verificationStatus')
+      .populate('selectedSupplierProductId', 'supplierSku productCost shippingCost currency variantInformation')
+      .lean();
+
+    return sendSuccess(res, decisions);
+  } catch (err: any) {
+    return sendError(res, 'INTERNAL_ERROR', err?.message || 'Failed to list sourcing decisions', [], 500);
+  }
+});
+
+/**
+ * GET /api/product-intelligence/supplier-products
+ * Lists all organization-scoped supplier products (supports ?supplierId=)
+ */
+productIntelligenceRouter.get('/supplier-products', tenantMiddleware(), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const query: any = { organizationId: new Types.ObjectId(req.organizationId!) };
+    if (req.query.supplierId && Types.ObjectId.isValid(req.query.supplierId as string)) {
+      query.supplierId = new Types.ObjectId(req.query.supplierId as string);
+    }
+
+    const items = await SupplierProductModel.find(query)
+      .sort({ createdAt: -1 })
+      .limit(200)
+      .populate('supplierId', 'name country verificationStatus')
+      .populate('researchId', 'title category')
+      .lean();
+
+    return sendSuccess(res, items);
+  } catch (err: any) {
+    return sendError(res, 'INTERNAL_ERROR', err?.message || 'Failed to list supplier products', [], 500);
   }
 });
 
