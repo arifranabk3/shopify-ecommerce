@@ -41,3 +41,4 @@ export function slugify(text: string): string {
 export * from './product-intelligence-calculator';
 export * from './purchase-order-calculator';
 export * from './inventory-warehouse-calculator';
+export * from './inventory-intelligence-calculator';

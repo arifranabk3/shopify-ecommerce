@@ -132,3 +132,23 @@ export const receiveWarehouseTransferSchema = z.object({
   missingQuantity: z.number().int().min(0).default(0),
   notes: z.string().trim().max(1000).optional()
 });
+
+export const createStockReservationSchema = z.object({
+  inventoryItemId: objectIdField,
+  orderReference: z.string().trim().min(1).max(120),
+  reservationKey: z.string().trim().min(3).max(160),
+  quantity: z.number().int().min(1),
+  notes: z.string().trim().max(1000).optional(),
+  expiresAt: z.string().datetime().optional()
+});
+
+export const fulfillStockReservationSchema = z.object({
+  fulfillmentKey: z.string().trim().min(3).max(160),
+  quantity: z.number().int().min(1).optional(),
+  notes: z.string().trim().max(1000).optional()
+});
+
+export const releaseOrCancelReservationSchema = z.object({
+  actionKey: z.string().trim().min(3).max(160),
+  reason: z.string().trim().min(3).max(1000)
+});
